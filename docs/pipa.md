@@ -20,7 +20,7 @@ Pad 6 (`pipa`: Snapdragon 870, Kryo 585 = Cortex-A77 + A55, Adreno 650, 8 GB LPD
 
 | Need | Pad 6 | Notes |
 | --- | --- | --- |
-| arm64 with LSE atomics | yes (Armv8.2: `atomics`, `lrcpc`) | no PAuth, JSCVT or FCMA: authenticated branches and loads are rewritten when the firmware is prepared, the rest trapped and done in software (`isa_compat.cpp`) |
+| arm64 with LSE atomics | yes (Armv8.2: `atomics`, `lrcpc`) | macOS is compiled for the M1: what the A77 lacks is trapped and done in software (`isa_compat.cpp`): PAuth, JSCVT, RCpc2 (`LDAPUR`/`STLUR`), FlagM/FlagM2, SB, DIT, SHA3, FRINTTS, FHM (`FMLAL`/`FMLSL`) and FCMA (`FCMLA`/`FCADD`), checked against the real instructions under qemu (`tests/isa/run.sh`) |
 | Linux kernel | 4.19 | the floor above |
 | Memory | 8 GB | Android reports a little less than 8 GB; the guide wants 6 GiB |
 | Storage | 256 GB | macOS's download is ~25.6 GB; the whole install wants 65 GB free |
