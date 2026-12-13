@@ -436,6 +436,8 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   return true;
 }
 
+bool g_plain_load;  // --plain-load (set_plain_load)
+
 void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   if (patches.empty()) return;
   std::sort(patches.begin(), patches.end());
@@ -545,6 +547,57 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+// --plain-load: the PACGA of the cache images that trap on it most, as LSL Xd, Xn, #32 (the
+// software does the rest the same way: isa_compat::set_plain_pacga). CoreFoundation's were
+// over 17 million traps in WindowServer alone, a check of each CF object it touches. Done
+// where the cache is mapped, before its ranges are kept, as the fast-svc rewrite is.
+void patch_shared_cache_pacga() {
+  if (!isa_compat::plain_pacga()) return;
+  const uint64_t base = g_cache.base;
+  if (!base) return;
+  uint32_t images[2];
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  static const char* const kImages[] = {"/CoreFoundation", "/Foundation", "/libobjc.A.dylib"};
+  std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    const size_t len = strlen(name);
+    bool wanted = false;
+    for (const char* tail : kImages) {
+      const size_t t = strlen(tail);
+      wanted |= len >= t && !strcmp(name + len - t, tail);
+    }
+    if (!wanted) continue;
+    uint32_t mh[8];
+    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd = rd<uint32_t>(cmds + at), clen = rd<uint32_t>(cmds + at + 4);
+      if (clen < 8 || clen > mh[5] - at) break;
+      if (cmd == 0x19 && clen >= 72 && (rd<uint32_t>(cmds + at + 60) & 4)) {
+        const uint32_t nsects = rd<uint32_t>(cmds + at + 64);
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= clen; ++s) {
+          const uint8_t* sect = cmds + at + 72 + s * 80;
+          const uint64_t saddr = rd<uint64_t>(sect + 32), ssize = rd<uint64_t>(sect + 40);
+          if (!(rd<uint32_t>(sect + 64) & 0x80000400u)) continue;
+          const auto* w = reinterpret_cast<const uint32_t*>(saddr);
+          for (uint64_t i = 0; i < ssize / 4; ++i) {
+            if ((w[i] & 0xffe0fc00u) == 0x9ac03000u) word_patches.emplace_back(saddr + i * 4, isa_compat::plain_word(w[i]));
+          }
+        }
+      }
+      at += clen;
+    }
+  }
+  const size_t n = word_patches.size();
+  patch_pages_words(word_patches);
+  logf("ikernel: plain-load: %zu PACGA in CoreFoundation, Foundation and libobjc made plain", n);
+}
+
 }  // namespace
 
 uint64_t trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) { return alloc_trampoline_near(lo, hi, len); }
@@ -620,6 +673,7 @@ void map_shared_cache(const char* guest_dir) {
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
+  if (g_plain_load) patch_shared_cache_pacga();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -709,7 +763,6 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
-bool g_plain_load;  // --plain-load
 void set_plain_load(bool on) { g_plain_load = on; }
 
 // --plain-load (Settings: Faster M1 code, off by default): an image's pointer-authentication

@@ -605,6 +605,7 @@ uint64_t g_keep_lo, g_keep_hi;  // corecrypto's __TEXT
 bool g_keep_read;
 std::atomic<uint64_t> g_traps{0}, g_patched{0};
 bool g_rewrite_pauth;  // --rewrite-pauth
+bool g_plain_pacga;    // --plain-load: PACGA as LSL Xd, Xn, #32 (see set_plain_pacga)
 uint64_t g_dyld_lo, g_dyld_hi;  // where this program's dyld is, for the log
 std::atomic<uint64_t> g_plain_at_load{0};  // words the loader made plain (--plain-load)
 
@@ -954,7 +955,12 @@ void reset() {
 }
 
 void set_rewrite_pauth(bool on) { g_rewrite_pauth = on; }
-uint32_t plain_word(uint32_t w) { return plain_pauth(w); }
+uint32_t plain_word(uint32_t w) {
+  if (plain_pacga() && (w & 0xffe0fc00u) == 0x9ac03000u) return 0xD3607C00u | (w & 0x3FFu);  // LSL Xd, Xn, #32
+  return plain_pauth(w);
+}
+void set_plain_pacga(bool on) { g_plain_pacga = on; }
+bool plain_pacga() { return g_plain_pacga && g_generic_pac; }
 void note_plain_at_load(uint64_t words) { g_plain_at_load.fetch_add(words, std::memory_order_relaxed); }
 void note_dyld(uint64_t lo, uint64_t hi) {
   g_dyld_lo = lo;
@@ -1044,7 +1050,8 @@ bool emulate(ucontext_t* uc) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
     const unsigned rm = (insn >> 16) & 31;
-    if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+    const uint64_t n = rn == 31 ? 0 : m.regs[rn];
+    if (rd != 31) m.regs[rd] = g_plain_pacga ? n << 32 : generic_code(n, rm == 31 ? m.sp : m.regs[rm]);
     m.pc += 4;
     count_trap(at, insn);
     return true;
