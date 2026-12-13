@@ -18,20 +18,11 @@ jobs:
           git checkout -q FETCH_HEAD
           set +x
           show() { echo "=== $1 $2"; awk -v r="$2" 'BEGIN{split(r,x,",")} NR>=x[1]&&NR<=x[2]{printf "%5d| %s\n",NR,$0}' "$1"; }
-          show src/freedreno/common/freedreno_devices.py 140,262
-          show src/freedreno/common/freedreno_devices.py 520,562
-          show src/freedreno/common/freedreno_devices.py 690,800
-          show src/freedreno/ir3/ir3_nir.c 140,285
-          show src/freedreno/ir3/ir3_nir.c 1225,1265
-          show src/freedreno/ir3/ir3_nir.c 1560,1662
-          show src/freedreno/ir3/ir3_nir_lower_io_offsets.c 360,410
-          show src/freedreno/ir3/ir3_compiler_nir.c 1970,2005
-          show src/freedreno/ir3/ir3_a6xx.c 30,170
-          show src/freedreno/vulkan/tu_shader.cc 1850,1880
-          show src/freedreno/vulkan/tu_shader.cc 3640,3680
-          show src/freedreno/vulkan/tu_device.cc 3055,3080
-          show src/freedreno/vulkan/tu_device.cc 1498,1510
-          show src/freedreno/vulkan/tu_descriptor_set.cc 90,110
-          show src/freedreno/vulkan/tu_descriptor_set.cc 1140,1190
-          grep -n "storage_8bit\|storage_16bit" src/freedreno/ir3/ir3_compiler.c src/freedreno/ir3/ir3_compiler.h
-          show src/compiler/nir/nir_lower_mem_access_bit_sizes.c 120,520
+          wc -l src/compiler/nir/nir_lower_mem_access_bit_sizes.c
+          show src/compiler/nir/nir_lower_mem_access_bit_sizes.c 360,700
+          grep -n "^[a-z].*(\|^{" src/freedreno/ir3/ir3_nir.c | awk -F: '$1>1450 && $1<1700' 
+          grep -n "^[a-z_]*(\|^tu_[a-z_]*(\|^static .*(\|lower_ssbo_descriptor\|tu_lower_io\|nir_lower_explicit_io\|lower_ssbo_descriptor_instr\|nir_shader_intrinsics_pass(shader, lower_ssbo" src/freedreno/vulkan/tu_shader.cc | awk -F: '($1>1800 && $1<1900) || ($1>3500 && $1<3700) || /explicit_io|tu_lower_io|ssbo_desc/'
+          show src/freedreno/vulkan/tu_shader.cc 3560,3640
+          show src/freedreno/vulkan/tu_shader.cc 1880,1920
+          grep -n "load_global\|store_global" src/freedreno/ir3/ir3_compiler_nir.c | head -20
+          grep -n "include" src/freedreno/vulkan/tu_shader.cc | head -30
