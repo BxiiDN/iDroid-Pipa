@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Temporary: prints parts of the pinned Mesa source to the log (Adreno 650 8-bit storage).
+name: research-mesa
+on:
+  push:
+    branches: [research-mesa]
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Mesa
+        run: |
+          set -x
+          PIN=$(awk '$1=="mesa"{print $3}' gpu/sources.lock)
+          git init -q m && cd m && git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch -q --depth 1 origin $PIN && git checkout -q FETCH_HEAD
+          cat VERSION
+          grep -n "storage_8bit\|storage_16bit\|^a6xx_gen\|^a7xx_gen\|^add_gpus\|GPUId(650\|chip_id=0x06050\|a650\|A650" src/freedreno/common/freedreno_devices.py | head -80
+          grep -rn "storage_8bit" src/freedreno | head -40
+          grep -n -B3 -A3 "storageBuffer8BitAccess\|uniformAndStorageBuffer8BitAccess\|storagePushConstant8\|shaderInt8\|KHR_8bit_storage\|8bit_storage" src/freedreno/vulkan/tu_device.cc | head -120
+          grep -rn -B2 -A12 "lower_mem_access_bit_sizes\|nir_mem_access_size_align" src/freedreno/ir3/*.c src/freedreno/vulkan/*.cc | head -200
+          sed -n '1,120p' src/compiler/nir/nir_lower_mem_access_bit_sizes.c
+          grep -n "may_lower_unaligned_stores_to_atomics\|nir_lower_mem_access_bit_sizes_options" -A12 src/compiler/nir/nir.h | head -60
+          grep -rn "bit_size == 8\|8-bit\|8bit" src/freedreno/ir3/ir3_compiler_nir.c src/freedreno/ir3/ir3_a6xx.c src/freedreno/ir3/ir3_nir.c | head -60
