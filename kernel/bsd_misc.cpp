@@ -8,7 +8,11 @@
 #include <cerrno>
 #include <cstdio>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <cstddef>
 
 #include <atomic>
 #include <cstring>
@@ -21,6 +25,7 @@
 #include "log.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
 #include "trap.h"
 #include "gen/trap_names.inc"
 
@@ -149,7 +154,8 @@ PersonaTable* personas() {
 
 // Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
 // duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
+// that is refused, asks the sender's fileport server for it, else reopens it through /proc,
+// which works for files).
 struct Fileport { int32_t host_pid; int32_t fd; };
 struct FileportTable {
   shm::Lock lock;
@@ -162,11 +168,155 @@ FileportTable* fileports() {
   return t;
 }
 
+// Without pidfd_getfd (Linux before 5.6, such as the Xiaomi Pad 6's msm-4.19 kernel), /proc
+// reopens a file but not a socket, and a reopened file gets an offset of its own. There the
+// process that made a fileport hands its descriptor over itself: a kernel thread of its own
+// answers a connection on an abstract Unix socket named for its pid with the descriptor asked
+// for (SCM_RIGHTS), if the fileport table names it as this process's and the caller is the
+// same user (the app). Started with the process's first fileport, on such a kernel only.
+bool pidfd_getfd_missing() {
+  static std::atomic<int> state{0};  // 0 not known yet, 1 there, 2 missing
+  int s = state.load(std::memory_order_relaxed);
+  if (s == 0) {
+    errno = 0;
+    const long r = syscall(SYS_pidfd_getfd, -1, 0, 0);
+    s = (r < 0 && errno == ENOSYS) ? 2 : 1;
+    state.store(s, std::memory_order_relaxed);
+  }
+  return s == 2;
+}
+
+socklen_t fd_server_address(pid_t pid, sockaddr_un* a) {
+  memset(a, 0, sizeof *a);
+  a->sun_family = AF_UNIX;
+  const int n = snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "idroid-fileport-%d", static_cast<int>(pid));
+  return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+}
+
+bool fileport_is_mine(int32_t fd) {
+  FileportTable* t = fileports();
+  if (!t || fd < 0) return false;
+  const int32_t me = static_cast<int32_t>(getpid());
+  shm::Hold h(t->lock);
+  for (const Fileport& f : t->f)
+    if (f.host_pid == me && f.fd == fd) return true;
+  return false;
+}
+
+void* fd_server_main(void* arg) {
+  const int listener = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  for (;;) {
+    const int c = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    if (c < 0) {
+      if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE) continue;
+      return nullptr;
+    }
+    timeval tv{1, 0};  // a caller that asks for nothing does not hold the server
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    ucred cred{};
+    socklen_t len = sizeof cred;
+    int32_t want = -1;
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 && cred.uid == getuid() &&
+        recv(c, &want, sizeof want, MSG_WAITALL) == static_cast<ssize_t>(sizeof want) && fileport_is_mine(want)) {
+      char byte = 0;
+      iovec iov{&byte, 1};
+      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+      msghdr m{};
+      m.msg_iov = &iov;
+      m.msg_iovlen = 1;
+      m.msg_control = control;
+      m.msg_controllen = sizeof control;
+      cmsghdr* cm = CMSG_FIRSTHDR(&m);
+      cm->cmsg_level = SOL_SOCKET;
+      cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cm), &want, sizeof want);
+      if (sendmsg(c, &m, MSG_NOSIGNAL) < 0)
+        ILOG(kMissing, "fileport server: sending fd %d: %s", want, strerror(errno));
+    }
+    close(c);
+  }
+}
+
+// Starts this process's server once (a child of fork starts its own: the thread is not copied,
+// and the parent's listening socket it was left is closed).
+void ensure_fd_server() {
+  static std::atomic<int32_t> started{0};  // the pid whose server runs
+  static std::atomic<int32_t> lock{0};     // the pid starting one
+  static int listener = -1;
+  const int32_t me = static_cast<int32_t>(getpid());
+  if (started.load(std::memory_order_acquire) == me) return;
+  for (;;) {
+    int32_t held = lock.load(std::memory_order_acquire);
+    if (held == me) { sched_yield(); continue; }  // another thread of this process is at it
+    if (lock.compare_exchange_weak(held, me, std::memory_order_acq_rel)) break;  // free, or a parent's
+  }
+  if (started.load(std::memory_order_acquire) != me) {
+    if (listener >= 0) close(listener);  // the parent's, inherited through fork
+    listener = -1;
+    sockaddr_un a;
+    const socklen_t alen = fd_server_address(me, &a);
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s >= 0 && bind(s, reinterpret_cast<sockaddr*>(&a), alen) == 0 && listen(s, 16) == 0) {
+      listener = fcntl(s, F_DUPFD_CLOEXEC, 2000);  // out of the guest's way, as the kept fds are
+      close(s);
+      pthread_t t;
+      if (listener >= 0 &&
+          create_host_thread(&t, nullptr, fd_server_main, reinterpret_cast<void*>(static_cast<intptr_t>(listener))) == 0) {
+        pthread_detach(t);
+        started.store(me, std::memory_order_release);
+      } else {
+        ILOG(kMissing, "fileport server: cannot start: %s", strerror(errno));
+        if (listener >= 0) close(listener);
+        listener = -1;
+      }
+    } else {
+      ILOG(kMissing, "fileport server: socket: %s", strerror(errno));
+      if (s >= 0) close(s);
+    }
+  }
+  lock.store(0, std::memory_order_release);
+}
+
+// The descriptor fd of process pid, from its server; -1 where it has none or refuses.
+int fd_from_server(pid_t pid, int32_t fd) {
+  sockaddr_un a;
+  const socklen_t alen = fd_server_address(pid, &a);
+  const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return -1;
+  timeval tv{2, 0};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  int got = -1;
+  if (connect(s, reinterpret_cast<sockaddr*>(&a), alen) == 0 &&
+      send(s, &fd, sizeof fd, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof fd)) {
+    char byte;
+    iovec iov{&byte, 1};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr m{};
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    // Not close-on-exec: as Darwin's fileport_makefd, and as the /proc path below, gives it.
+    if (recvmsg(s, &m, 0) > 0)
+      for (cmsghdr* cm = CMSG_FIRSTHDR(&m); cm; cm = CMSG_NXTHDR(&m, cm))
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len >= CMSG_LEN(sizeof(int)))
+          memcpy(&got, CMSG_DATA(cm), sizeof got);
+  }
+  const int saved = errno;
+  close(s);
+  errno = got >= 0 ? 0 : saved;
+  return got;
+}
+
 Sys fileport_makeport(int fd, uint64_t name_out) {
   FileportTable* t = fileports();
   if (!t) return Sys::fail(d::ENOMEM_);
   int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
   if (keep < 0) return Sys::fail(d::err(errno));
+  if (pidfd_getfd_missing()) ensure_fd_server();
   kevent::socket_duplicated(fd, keep);
   necp_duplicated(fd, keep, true);
   uint32_t idx;
@@ -202,6 +352,7 @@ Sys fileport_makefd(uint32_t name) {
       fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
       close(pfd);
     }
+    if (fd < 0) fd = fd_from_server(fp.host_pid, fp.fd);  // a kernel without pidfd_getfd
     if (fd < 0) {
       char p[64];
       snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);

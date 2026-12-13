@@ -77,24 +77,18 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
         PhoneDisplay display = null;
-        if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                        prefs.getInt(PhoneDisplay.SCALE, 3)).effective(extra);
-            } catch (IllegalArgumentException e) {
-                return launchFailed(c, boot, "Invalid phone display option", e);
-            }
-            if (display != null && !extra.contains("--phone-display")) {
-                cmd.add("--phone-display");
-                cmd.add(display.spec());
-            }
-        } else if (device == Device.MAC) {
+        if (device == Device.MAC) {
+            // The tablet's own panel (2880x1800 on the Xiaomi Pad 6), landscape.
             int[] geom = Device.macPanelGeometry(c);
             cmd.add("--panel");
             cmd.add(geom[0] + "x" + geom[1] + "@" + geom[2]);
             cmd.add("--touch-rotate");
             cmd.add("0");
+            // How a finger on the glass reaches macOS: a trackpad, or the pointer where it touches.
+            if (!extra.contains("--touch-mode")) {
+                cmd.add("--touch-mode");
+                cmd.add(MacTouch.direct(c) ? "direct" : "trackpad");
+            }
         }
         java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
@@ -256,8 +250,8 @@ final class Kernel {
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
     static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
+        if (Device.current(c) != Device.MAC || !hasFirmware(c)) return;
+        switchTo(c, Device.MAC);
         boot(c);
     }
 

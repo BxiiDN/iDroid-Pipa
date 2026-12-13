@@ -147,7 +147,7 @@ final class Installer {
     static void installClip(Context context) {
         Context c = context.getApplicationContext();
         worker.execute(() -> {
-            File inbox = new InstallJobs(Device.PHONE.home(c)).inbox;
+            File inbox = new InstallJobs(c.getFilesDir()).inbox;
             // Use the IPA worker's staging names so recovery can reclaim interrupted copies.
             // No job record: Clip is bundled with the app and keeps the guest's error alerts.
             File entry = new File(inbox, InstallJobs.newId());
@@ -227,7 +227,7 @@ final class Installer {
     }
 
     static boolean quickAction(Context c, byte command) {
-        return signal(new File(Device.PHONE.home(c), "quick-actions.fifo"), command);
+        return signal(new File(c.getFilesDir(), "quick-actions.fifo"), command);
     }
 
     private static boolean signal(File fifo, byte command) {

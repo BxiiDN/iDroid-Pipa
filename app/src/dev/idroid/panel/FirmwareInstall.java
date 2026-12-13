@@ -35,7 +35,7 @@ final class FirmwareInstall {
      */
     private static final String[] STEPS = {"system", "cryptex", "cache", "registry", "data"};
     /** The weights of the install under way, or of the last: the Device's (a watch has no cryptex step). */
-    private static volatile long[] weights = Device.PHONE.installWeights;
+    private static volatile long[] weights = Device.MAC.installWeights;
 
     static long total() {
         long t = 0;

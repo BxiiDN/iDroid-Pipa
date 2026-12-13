@@ -17,6 +17,9 @@ extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
+// macOS (desktop pointer, no touchscreen digitizer): true puts the pointer where the finger is
+// (--touch-mode direct, an absolute pointing device's events); false keeps the trackpad.
+extern bool g_touch_direct;
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

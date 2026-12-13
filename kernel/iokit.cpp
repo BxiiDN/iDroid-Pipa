@@ -43,6 +43,7 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+bool g_touch_direct = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -1500,6 +1501,15 @@ struct {
   float start_x, start_y, last_x[2], last_y[2];
   uint64_t last_tap_ns;
 } g_trackpad{};
+// Direct touch (--touch-mode direct): the pointer where the finger is. A press waits until the
+// finger travels or lifts, so that a second finger can still make it a scroll or a right click.
+struct {
+  bool down[2];
+  bool two_finger, scrolled, pressed, in_range;
+  int source;
+  float start_x, start_y, x, y, last_y[2];
+  uint32_t buttons;  // the buttons last reported
+} g_direct{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1965,6 +1975,120 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   hid_enqueue(d, &q, sizeof q);
 }
 
+// An absolute pointing device's report (IOHIDFamily makes one of a tablet's or a virtual
+// machine's absolute mouse: a digitizer event of a puck, its position 0..1 across the screen,
+// its buttons, in range while it is over the surface). x and y are already turned (rotate).
+void puck_from_host(HidService& d, float x, float y, uint32_t buttons, bool in_range, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidDigitizerEventData e;
+  } __attribute__((packed)) q{};
+  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4 };  // kIOHIDDigitizerEvent*
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17;
+  constexpr uint32_t kDigitizer = 11, kPuck = 1;
+  const bool touch = (buttons & 1) != 0;
+  uint32_t change = kPosition;
+  if (in_range != g_direct.in_range) change |= kRange;
+  if (touch != ((g_direct.buttons & 1) != 0)) change |= kTouch;
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = kDigitizer;
+  q.e.options = q.h.options;
+  q.e.x = x < 0 ? 0 : x > 1 ? 1 : x;
+  q.e.y = y < 0 ? 0 : y > 1 ? 1 : y;
+  q.e.transducer_type = kPuck;
+  q.e.identity = 1;
+  q.e.event_mask = change;
+  q.e.button_mask = buttons;
+  q.e.tip_pressure = touch ? 1.0 : 0.0;
+  hid_enqueue(d, &q, sizeof q);
+  g_direct.in_range = in_range;
+  g_direct.buttons = buttons;
+}
+
+// A finger's position on the glass as a position on macOS's screen (--touch-rotate).
+void direct_point(float x, float y, float* out_x, float* out_y) {
+  x = x < 0 ? 0 : x > 1 ? 1 : x;
+  y = y < 0 ? 0 : y > 1 ? 1 : y;
+  if (g_touch_rotate == 90) { *out_x = 1 - y; *out_y = x; }
+  else if (g_touch_rotate == 180) { *out_x = 1 - x; *out_y = 1 - y; }
+  else if (g_touch_rotate == 270) { *out_x = y; *out_y = 1 - x; }
+  else { *out_x = x; *out_y = y; }
+}
+
+// Direct touch: one finger points and clicks where it touches (a tap clicks, a touch that
+// travels drags with the left button), two fingers scroll, and two fingers that lift without
+// scrolling right-click. Lock held.
+void direct_from_host(HidService& p, const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kDisconnected) {
+    if ((g_direct.down[0] || g_direct.down[1]) && g_direct.source == in.source) {
+      puck_from_host(p, g_direct.x, g_direct.y, 0, false, in.time_ns);
+      g_direct.down[0] = g_direct.down[1] = g_direct.pressed = g_direct.two_finger = false;
+    }
+    return;
+  }
+  if (in.a > 1) return;
+  const uint32_t fi = in.a;
+  float x, y;
+  direct_point(in.x, in.y, &x, &y);
+  // 8 points of the panel before a touch is a drag rather than a tap.
+  const float slop_x = 8.0f / static_cast<float>(kPanelWidth), slop_y = 8.0f / static_cast<float>(kPanelHeight);
+  if (in.b == 0) {  // finger down
+    if (!g_direct.down[0] && !g_direct.down[1]) {
+      g_direct.source = in.source;
+      g_direct.two_finger = g_direct.scrolled = g_direct.pressed = false;
+      g_direct.start_x = g_direct.x = x;
+      g_direct.start_y = g_direct.y = y;
+      puck_from_host(p, x, y, 0, true, in.time_ns);  // the pointer comes to the finger
+    } else if (g_direct.source != in.source) {
+      return;
+    } else if (!g_direct.pressed) {
+      g_direct.two_finger = true;
+    }
+    g_direct.down[fi] = true;
+    g_direct.last_y[fi] = in.y;
+  } else if (!g_direct.down[fi] || g_direct.source != in.source) {
+    return;
+  } else if (in.b == 1) {  // finger move
+    if (g_direct.two_finger) {
+      if (fi == 0) {
+        const double dy = static_cast<double>(in.y - g_direct.last_y[0]) * kPanelHeight;
+        if (std::abs(dy) > 0.5) {
+          g_direct.scrolled = true;
+          wheel_from_host(p, static_cast<float>(dy * 0.12));
+        }
+      }
+      g_direct.last_y[fi] = in.y;
+      return;
+    }
+    if (fi != 0 && g_direct.down[0]) return;  // the first finger leads
+    g_direct.x = x;
+    g_direct.y = y;
+    if (!g_direct.pressed && (std::abs(x - g_direct.start_x) > slop_x || std::abs(y - g_direct.start_y) > slop_y)) {
+      g_direct.pressed = true;  // a drag: press where the finger came down, then follow it
+      puck_from_host(p, g_direct.start_x, g_direct.start_y, 1, true, in.time_ns);
+    }
+    puck_from_host(p, x, y, g_direct.pressed ? 1 : 0, true, in.time_ns);
+  } else {  // finger up / cancel
+    g_direct.down[fi] = false;
+    if (g_direct.down[0] || g_direct.down[1]) return;
+    const bool cancelled = in.b != 2;
+    if (g_direct.pressed) {
+      puck_from_host(p, g_direct.x, g_direct.y, 0, true, in.time_ns);
+    } else if (!cancelled && g_direct.two_finger && !g_direct.scrolled) {
+      puck_from_host(p, g_direct.start_x, g_direct.start_y, 2, true, in.time_ns);  // right click
+      puck_from_host(p, g_direct.start_x, g_direct.start_y, 0, true, in.time_ns);
+    } else if (!cancelled && !g_direct.two_finger) {
+      puck_from_host(p, g_direct.x, g_direct.y, 1, true, in.time_ns);  // a tap: a click
+      puck_from_host(p, g_direct.x, g_direct.y, 0, true, in.time_ns);
+    }
+    g_direct.pressed = g_direct.two_finger = false;
+  }
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
@@ -1987,6 +2111,10 @@ void input_from_host(const hostlink::Input& in) {
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
       // tap-and-drag, two-finger right-click, and two-finger scroll.
+      if (g_touch_direct) {
+        direct_from_host(*p, in);
+        return;
+      }
       if (in.kind == hostlink::Input::kDisconnected) {
         if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);

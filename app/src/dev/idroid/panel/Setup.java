@@ -146,17 +146,25 @@ final class Setup {
     }
 
     /**
-     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
-     * that is the version the fallback below needs. Not tried below 6.1.
+     * The Linux release ikernel needs, as {major, minor}: 5.13 where the processor has pointer
+     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off). Where it has none, 4.19:
+     * the Xiaomi Pad 6 (Snapdragon 870, Cortex-A77/A55, no PAuth) ships Qualcomm's msm-4.19,
+     * and what ikernel uses past it has a fallback there (pidfd_getfd, 5.6: the sender's
+     * fileport server, kernel/bsd_misc.cpp; pidfd_open, 5.3: the torch's owner watch, which
+     * macOS does not use). Unknown counts as 5.13: that is the version the fallback below needs.
      */
-    static int kernelMinor(Boolean pauth) {
-        return Boolean.FALSE.equals(pauth) ? 10 : 13;
+    static int[] kernelNeeded(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth) ? new int[] {4, 19} : new int[] {5, 13};
+    }
+
+    /** kernelNeeded, as the guide shows it ("4.19"). */
+    static String kernelNeededText(Boolean pauth) {
+        int[] v = kernelNeeded(pauth);
+        return v[0] + "." + v[1];
     }
 
     static boolean kernelOk(Boolean pauth) {
-        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelNeeded(false));
         // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
         // selected, so this process's key state does not change.
         try {
@@ -166,15 +174,15 @@ final class Setup {
             // Where the features could not be read, a failed probe is not proof of a PAuth
             // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
             // version fallback there; a known-PAuth CPU with no prctl is a real failure.
-            return pauth == null && kernelVersionOk(kernelMinor(true));
+            return pauth == null && kernelVersionOk(kernelNeeded(true));
         }
     }
 
-    private static boolean kernelVersionOk(int minor) {
+    private static boolean kernelVersionOk(int[] needed) {
         String[] v = kernelRelease().split("[.-]");
         try {
             int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && vminor >= minor);
+            return major > needed[0] || (major == needed[0] && vminor >= needed[1]);
         } catch (RuntimeException e) {
             return true;
         }

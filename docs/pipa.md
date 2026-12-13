@@ -1,0 +1,49 @@
+# iDroid-Pipa: macOS on the Xiaomi Pad 6
+
+This fork of [iDroid](https://github.com/tiann/iDroid) is set up for one device, the Xiaomi
+Pad 6 (`pipa`: Snapdragon 870, Kryo 585 = Cortex-A77 + A55, Adreno 650, 8 GB LPDDR5,
+256 GB UFS 3.1, 2880×1800 panel), and runs one system on it: macOS on a MacBook Air.
+
+## What differs from upstream
+
+| Area | Upstream | This fork |
+| --- | --- | --- |
+| Systems | iPhone 14 (iOS 27.2.1), iPad mini, MacBook Air, Apple Watch | MacBook Air (macOS 27.2.1, 26B131) only: the iPhone 14, iPad and Apple Watch firmware entries are removed (`Device.java`) |
+| macOS screen | the tablet's shape, at most 2560 pixels wide | the tablet's own panel, up to 2880 wide: 2880×1800 (16:10) on the Pad 6, pixel for pixel (`Device.macPanelGeometry`) |
+| Touch on macOS | a trackpad | a trackpad (default), or **direct touch** (Settings → *Direct touch*, experimental): the pointer goes where the finger is (`kernel/iokit.cpp`, `--touch-mode direct`) |
+| Kernel floor without PAuth | Linux 5.10 | Linux 4.19, the Pad 6's `msm-4.19` (`Setup.kernelNeeded`) |
+| Fileports without `pidfd_getfd` (Linux < 5.6) | reopened through `/proc`: files only | handed over by the sender's own fileport server (SCM_RIGHTS over an abstract Unix socket): sockets too, and the same open file (`kernel/bsd_misc.cpp`) |
+| Update check, source link | `tiann/iDroid` | `BxiiDN/iDroid-Pipa` |
+
+## The Pad 6's hardware, as iDroid needs it
+
+| Need | Pad 6 | Notes |
+| --- | --- | --- |
+| arm64 with LSE atomics | yes (Armv8.2: `atomics`, `lrcpc`) | no PAuth, JSCVT or FCMA: authenticated branches and loads are rewritten when the firmware is prepared, the rest trapped and done in software (`isa_compat.cpp`) |
+| Linux kernel | 4.19 | the floor above |
+| Memory | 8 GB | Android reports a little less than 8 GB; the guide wants 6 GiB |
+| Storage | 256 GB | macOS's download is ~25.6 GB; the whole install wants 65 GB free |
+| GPU | Adreno 650 | the device's Vulkan driver is tried first; where it is below metal2vulkan's floor the app falls back to Mesa's Turnip, which the APK carries and which drives the a6xx |
+| Screen | 2880×1800, touch | macOS is drawn at 2880×1800, landscape, with the sensor choosing which way round |
+
+## Not tested yet
+
+Nothing of this fork has run on a Pad 6 yet. Upstream's macOS was shown working on a
+Snapdragon 8 Elite (kernel 6.6, Adreno 830, its own Vulkan driver). On the Pad 6, these are
+still open and need a device's logs (Settings → Share logs) to settle:
+
+- whether macOS's shared cache uses instructions past what the A77 has that the ISA layer
+  does not yet do (`fw/isa_census.py` lists them for a firmware);
+- the fileport server on 4.19 (Android's seccomp and SELinux policy for the app);
+- direct touch: whether macOS's event system takes the absolute (digitizer puck) events;
+  if the pointer does not follow the finger, turn *Direct touch* off;
+- Turnip on the Adreno 650 at 2880×1800.
+
+## Building
+
+As upstream: `.github/workflows/apk.yml` builds the APK on GitHub's `xcode-27` runners. On a
+fork, GitHub Actions must first be enabled (the repository's *Actions* tab). Without the
+`ANDROID_KEYSTORE` secret each build is signed with a key made for the run, so one build does
+not install over another; add a key of your own as that secret to keep updates installing.
+This fork still uses upstream's package name (`dev.idroid.panel`), app name and icon; before
+publishing a release give it a name, icon and package of its own ([TRADEMARKS.md](../TRADEMARKS.md)).

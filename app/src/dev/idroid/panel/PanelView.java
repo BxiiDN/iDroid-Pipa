@@ -203,7 +203,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     PanelView(Context context) {
         super(context);
         Device device = Device.current(context);
-        watch = device == Device.WATCH;
+        watch = false;  // macOS only
         mac = device == Device.MAC;
         if (mac) {
             int[] geom = Device.macPanelGeometry(context);
@@ -213,7 +213,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         saverOn = saverOnNow();
-        zoomButton = device == Device.PAD ? new ZoomButton(context) : null;
+        zoomButton = null;  // the iPad's
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -381,7 +381,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float w = Math.min(width, height * aspect), h;
         if (watch) {
             w *= WATCH_FILL;
-            if (panelWidth == 0) panelWidth = Device.WATCH.panelWidth;
+            if (panelWidth == 0) panelWidth = 352;  // upstream's Apple Watch (unused here)
             // Whole pixels where there is room for two or more of them; a small window takes what fits.
             if (w >= 2 * panelWidth) w = (float) Math.floor(w / panelWidth) * panelWidth;
         }

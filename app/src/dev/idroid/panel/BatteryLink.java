@@ -102,7 +102,7 @@ final class BatteryLink {
         int percent = Math.max(0, Math.min(100, level * 100 / scale));
         int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
         int plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-        if (Device.current(app) == Device.WATCH && !watchOnCharger(app)) {
+        if (false && !watchOnCharger(app)) {
             status = BatteryManager.BATTERY_STATUS_DISCHARGING;
             plugged = 0;
         }

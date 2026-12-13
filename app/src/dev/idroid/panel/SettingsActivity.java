@@ -177,7 +177,17 @@ public final class SettingsActivity extends Activity {
             row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                     v -> { Installer.recover(this); InstallHistory.show(this); });
         }
-        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current == Device.MAC) {
+            boolean on = MacTouch.direct(this);
+            ui.switchRow(g, getString(R.string.settings_mac_touch),
+                    getString(on ? R.string.settings_mac_touch_on : R.string.settings_mac_touch_off), on,
+                    (button, checked) -> {
+                        MacTouch.setDirect(this, checked);
+                        button.post(this::render);  // (not inside the switch's own callback)
+                    });
+            ui.footer(g, current.words(getString(R.string.display_next_boot)));
+        }
+        if (false && MainActivity.hasPip(this)) {  // the iPhone's picture in picture
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
@@ -187,7 +197,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
         }
-        if (current == Device.WATCH) {
+        if (false) {  // the Apple Watch's charger
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
             ui.switchRow(g, getString(R.string.settings_watch_charger),
@@ -197,7 +207,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (Device.current(this) == Device.PHONE) {
+        if (false) {  // the iPhone's display size
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
@@ -226,7 +236,7 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
-        if (Device.current(this) == Device.PHONE) {
+        if (false) {  // iOS's quick actions and clipboard
             // The features of the running iOS, apart from how it is shown.
             LinearLayout guest = group(null);
             row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {

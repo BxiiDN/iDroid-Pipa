@@ -10,42 +10,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * Each device has its own firmware (tools/fwprep/install.go lists the same members).
- * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
- * and files/mac/ respectively. The guide's welcome step or Settings selects one device at
- * a time and records its model in files/device, absent for the phone.
+ * The device the app is. This fork (iDroid-Pipa) is built for the Xiaomi Pad 6 (pipa,
+ * Snapdragon 870, Adreno 650) and runs only macOS on a MacBook Air: upstream's iPhone 14,
+ * iPad mini and Apple Watch firmware are removed. The Mac keeps its firmware, root and logs
+ * in files/mac/, as upstream lays it out, so a Mac system prepared by upstream's app moves
+ * over unchanged.
  */
 enum Device {
-    PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
-            "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/"
-                    + "iPhone14,7_27.2.1_24B156_Restore.ipsw",
-            11435790353L,
-            new String[] {"Firmware/all_flash/DeviceTree.d27ap.im4p", "141-09773-235.dmg.aea", "141-10327-223.dmg.aea"},
-            new long[] {51588L, 2415919104L, 8388608000L},
-            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
-            50_000_000_000L, 1170f / 2532f, 1170),
-    /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
-    WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
-            "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
-                    + "Watch7,1_27.2_24S118_Restore.ipsw",
-            5578255034L,
-            new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
-            new long[] {39628L, 5033164800L},
-            new long[] {11_201_016_522L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
-            24_000_000_000L, 352f / 430f, 352),
-    /**
-     * iPad mini (6th generation), Wi-Fi: the phone's chip (A15) and the phone's build of the
-     * system, as iPadOS. Its firmware is laid out as the phone's is, OS cryptex and all.
-     */
-    PAD("iPad14,1", "iPad mini (6th generation)", "iPad", "iPadOS", "27.2.1", "24B156", "pad",
-            "https://updates.cdn-apple.com/2026FallFCS/3817acb0-03ca-45b0-9e74-e37622c5d7a6/"
-                    + "iPad_Fall_2021_27.2.1_24B156_Restore.ipsw",
-            11076975641L,
-            new String[] {"Firmware/all_flash/DeviceTree.j310ap.im4p", "141-09336-234.dmg.aea", "141-10472-224.dmg.aea"},
-            // The ZIP stores 40094 bytes for the tree. fwprep checks its 40079 bytes after inflation.
-            new long[] {40094L, 2415919104L, 8053063680L},
-            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
-            50_000_000_000L, 1488f / 2266f, 1488),
     /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS cryptex. */
     MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
             "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
@@ -109,7 +80,7 @@ enum Device {
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return false;  // macOS only: no SpringBoard, and iDroid's iOS daemons are not installed
     }
 
     /** The device tree's file name (the download keeps the base name). */
@@ -130,7 +101,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH};
+        return new Device[] {MAC};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
@@ -138,6 +109,9 @@ enum Device {
         File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
         return new File(home, "root/sbin/launchd").exists();
     }
+
+    /** The widest macOS panel: the Xiaomi Pad 6's 2880 pixels. */
+    static final int MAC_MAX_WIDTH = 2880;
 
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
@@ -149,10 +123,12 @@ enum Device {
         int w = Math.max(dm.widthPixels, dm.heightPixels);
         int h = Math.min(dm.widthPixels, dm.heightPixels);
         if (w < 1280 || h < 720) { w = 1920; h = 1080; }
-        // Cap width at 2560 while keeping even dimensions and aspect ratio.
-        if (w > 2560) {
-            h = Math.round(h * (2560f / w));
-            w = 2560;
+        // Cap width at 2880 while keeping even dimensions and aspect ratio: the Xiaomi Pad 6's
+        // own 2880x1800 (16:10) panel is shown pixel for pixel, as a 15-inch MacBook Pro's
+        // Retina panel of the same size; a larger screen is scaled down to that width.
+        if (w > MAC_MAX_WIDTH) {
+            h = Math.round(h * ((float) MAC_MAX_WIDTH / w));
+            w = MAC_MAX_WIDTH;
         }
         w &= ~1;
         h &= ~1;
@@ -165,9 +141,10 @@ enum Device {
      * and it instead (styles kept).
      */
     CharSequence words(CharSequence text) {
-        if (this == PHONE || text == null) return text;
+        if (text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}};
+        // The strings name upstream's iPhone 14, iPhone and iOS (its device, kind and system).
+        String[][] swaps = {{"iPhone 14", name}, {"iPhone", kind}, {"iOS", system}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);
@@ -184,13 +161,8 @@ enum Device {
     static Device current(Context c) {
         Device d = current;
         if (d != null) return d;
-        d = PHONE;
-        try {
-            String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
-            for (Device x : values()) if (x.model.equals(name)) d = x;
-        } catch (IOException e) {
-            // no choice made: the phone
-        }
+        // Only the Mac: a choice an upstream build left (files/device) names nothing else here.
+        d = MAC;
         current = d;
         return d;
     }
@@ -198,8 +170,7 @@ enum Device {
     /** Makes the app this device from now on; through Kernel.switchTo, which ends the one that runs. */
     static void select(Context c, Device d) {
         try {
-            if (d == PHONE) Files.deleteIfExists(choice(c).toPath());
-            else Files.write(choice(c).toPath(), d.model.getBytes(StandardCharsets.UTF_8));
+            Files.write(choice(c).toPath(), d.model.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             android.util.Log.w("iDroid", "cannot keep the choice of device", e);
             return;
