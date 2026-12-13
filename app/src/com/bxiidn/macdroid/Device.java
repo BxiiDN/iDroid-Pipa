@@ -113,6 +113,12 @@ enum Device {
     /** The widest macOS panel: the Xiaomi Pad 6's 2880 pixels. */
     static final int MAC_MAX_WIDTH = 2880;
 
+    /** The MacBook Air's own panel width (upstream's cap). */
+    static final int MAC_AIR_WIDTH = 2560;
+
+    /** Preference (in "panel"): macOS on the full 2880-pixel panel (true, the default) or at 2560. */
+    static final String MAC_FULL_PANEL = "mac_full_panel";
+
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
@@ -126,9 +132,13 @@ enum Device {
         // Cap width at 2880 while keeping even dimensions and aspect ratio: the Xiaomi Pad 6's
         // own 2880x1800 (16:10) panel is shown pixel for pixel, as a 15-inch MacBook Pro's
         // Retina panel of the same size; a larger screen is scaled down to that width.
-        if (w > MAC_MAX_WIDTH) {
-            h = Math.round(h * ((float) MAC_MAX_WIDTH / w));
-            w = MAC_MAX_WIDTH;
+        // Settings → macOS resolution: the MacBook Air's own 2560 pixels (upstream's width, what
+        // the firmware's display was made for) where the full panel does not suit.
+        int max = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MAC_FULL_PANEL, true)
+                ? MAC_MAX_WIDTH : MAC_AIR_WIDTH;
+        if (w > max) {
+            h = Math.round(h * ((float) max / w));
+            w = max;
         }
         w &= ~1;
         h &= ~1;

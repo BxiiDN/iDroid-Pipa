@@ -156,6 +156,9 @@
     <string name="settings_detailed_log">详细日志</string>
     <string name="settings_detailed_log_on">日志记录系统请求但未得到的内容（下次启动起）</string>
     <string name="settings_detailed_log_off">只记录故障和系统自身的消息</string>
+    <string name="settings_mac_full_panel">全分辨率（2880 × 1800）</string>
+    <string name="settings_mac_full_panel_on">macOS 使用整块屏幕，逐像素显示</string>
+    <string name="settings_mac_full_panel_off">macOS 以 MacBook Air 自身的 2560 × 1600 运行，缩放到屏幕</string>
     <string name="settings_mac_touch">直接触控（实验性）</string>
     <string name="settings_mac_touch_on">指针移到触摸位置：轻触点按，移动拖拽，双指滚动，双指轻触为右键</string>
     <string name="settings_mac_touch_off">屏幕作为触控板：单指移动指针，轻触点按，双指滚动，双指轻触为右键</string>

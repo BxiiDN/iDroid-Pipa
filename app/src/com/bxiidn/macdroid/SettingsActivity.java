@@ -188,6 +188,14 @@ public final class SettingsActivity extends Activity {
                         MacTouch.setDirect(this, checked);
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
+            android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean full = panelPrefs.getBoolean(Device.MAC_FULL_PANEL, true);
+            ui.switchRow(g, getString(R.string.settings_mac_full_panel),
+                    getString(full ? R.string.settings_mac_full_panel_on : R.string.settings_mac_full_panel_off), full,
+                    (button, checked) -> {
+                        panelPrefs.edit().putBoolean(Device.MAC_FULL_PANEL, checked).apply();
+                        button.post(this::render);
+                    });
             ui.footer(g, current.words(getString(R.string.display_next_boot)));
         }
         if (false && MainActivity.hasPip(this)) {  // the iPhone's picture in picture

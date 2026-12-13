@@ -158,6 +158,9 @@
     <string name="settings_detailed_log">Detailed log</string>
     <string name="settings_detailed_log_on">The log names what the system asked for and did not get (from the next start)</string>
     <string name="settings_detailed_log_off">Only faults and the system\'s own messages are logged</string>
+    <string name="settings_mac_full_panel">Full resolution (2880 × 1800)</string>
+    <string name="settings_mac_full_panel_on">macOS uses the whole panel, pixel for pixel</string>
+    <string name="settings_mac_full_panel_off">macOS runs at 2560 × 1600, the MacBook Air\'s own panel, scaled to the screen</string>
     <string name="settings_mac_touch">Direct touch (experimental)</string>
     <string name="settings_mac_touch_on">The pointer goes where you touch: touch to click, move to drag, two fingers to scroll, a two-finger tap to right-click</string>
     <string name="settings_mac_touch_off">The screen is a trackpad: move the pointer with one finger, tap to click, two fingers to scroll, a two-finger tap to right-click</string>
