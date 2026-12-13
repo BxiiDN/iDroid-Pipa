@@ -15,11 +15,21 @@ jobs:
           PIN=$(awk '$1=="mesa"{print $3}' gpu/sources.lock)
           git init -q m && cd m && git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
           git fetch -q --depth 1 origin $PIN && git checkout -q FETCH_HEAD
-          cat VERSION
-          grep -n "storage_8bit\|storage_16bit\|^a6xx_gen\|^a7xx_gen\|^add_gpus\|GPUId(650\|chip_id=0x06050\|a650\|A650" src/freedreno/common/freedreno_devices.py | head -80
-          grep -rn "storage_8bit" src/freedreno | head -40
-          grep -n -B3 -A3 "storageBuffer8BitAccess\|uniformAndStorageBuffer8BitAccess\|storagePushConstant8\|shaderInt8\|KHR_8bit_storage\|8bit_storage" src/freedreno/vulkan/tu_device.cc | head -120
-          grep -rn -B2 -A12 "lower_mem_access_bit_sizes\|nir_mem_access_size_align" src/freedreno/ir3/*.c src/freedreno/vulkan/*.cc | head -200
-          sed -n '1,120p' src/compiler/nir/nir_lower_mem_access_bit_sizes.c
-          grep -n "may_lower_unaligned_stores_to_atomics\|nir_lower_mem_access_bit_sizes_options" -A12 src/compiler/nir/nir.h | head -60
-          grep -rn "bit_size == 8\|8-bit\|8bit" src/freedreno/ir3/ir3_compiler_nir.c src/freedreno/ir3/ir3_a6xx.c src/freedreno/ir3/ir3_nir.c | head -60
+          show() { echo "=== $1 $2"; sed -n "$2p" "$1" | cat -n | sed "s/^/   /"; }
+          show src/freedreno/common/freedreno_devices.py 140,262
+          show src/freedreno/common/freedreno_devices.py 520,562
+          show src/freedreno/common/freedreno_devices.py 690,800
+          show src/freedreno/ir3/ir3_nir.c 140,285
+          show src/freedreno/ir3/ir3_nir.c 1225,1265
+          show src/freedreno/ir3/ir3_nir.c 1560,1662
+          show src/freedreno/ir3/ir3_nir_lower_io_offsets.c 360,410
+          show src/freedreno/ir3/ir3_compiler_nir.c 1970,2005
+          show src/freedreno/ir3/ir3_a6xx.c 30,170
+          show src/freedreno/vulkan/tu_shader.cc 1850,1880
+          show src/freedreno/vulkan/tu_shader.cc 3640,3680
+          show src/freedreno/vulkan/tu_device.cc 3055,3080
+          show src/freedreno/vulkan/tu_device.cc 1498,1510
+          show src/freedreno/vulkan/tu_descriptor_set.cc 90,110
+          show src/freedreno/vulkan/tu_descriptor_set.cc 1140,1190
+          grep -n "storage_8bit\|storage_16bit" src/freedreno/ir3/ir3_compiler.c src/freedreno/ir3/ir3_compiler.h
+          show src/compiler/nir/nir_lower_mem_access_bit_sizes.c 120,520
