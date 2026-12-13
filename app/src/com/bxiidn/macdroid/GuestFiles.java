@@ -34,7 +34,11 @@ final class GuestFiles {
         if (device == Device.MAC) {
             // The speaker's driver built for macOS (scripts/build-audio.sh), where macOS's audio
             // server looks for third-party drivers.
-            copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            File hal = new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver");
+            copy(c, "assets/audio-mac/iDroidAudio.driver/", hal);
+            // The app's umask (0077) leaves what it makes to itself alone: macOS's audio server
+            // runs as _coreaudiod, and has to read the driver and look through its folders.
+            openUp(new File(root, "Library/Audio"));
             daemonJobs(c, root);
             timeZone(root);
             registry(c, root);
@@ -206,6 +210,17 @@ final class GuestFiles {
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
      */
+    /** Readable (and folders searchable) by every guest user, all the way down. */
+    private static void openUp(File f) {
+        if (!f.exists()) return;
+        f.setReadable(true, false);
+        if (f.isDirectory()) {
+            f.setExecutable(true, false);
+            File[] in = f.listFiles();
+            if (in != null) for (File e : in) openUp(e);
+        }
+    }
+
     static int copy(Context c, String prefix, File to) {
         int files = 0;
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {

@@ -286,7 +286,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.
-    if (!audio_server(g_exe_path)) return Sys::fail(d::EPERM_);
+    if (!audio_server(g_exe_path)) {
+      logf("ikernel: %s may not open the speaker (only the audio server)", g_exe_path);
+      return Sys::fail(d::EPERM_);
+    }
+    logf("ikernel: the speaker opened by %s", g_exe_path);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));

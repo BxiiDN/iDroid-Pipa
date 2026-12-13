@@ -475,10 +475,11 @@ void shed_under_pressure() {
 
   // What is shed, at which level (MemAvailable in % of MemTotal; on an 8 GB tablet with macOS
   // up, Android keeps it near 11-12% for long stretches, so 12% is no emergency there):
-  //   tier 0, below 12%: a second (third, ...) instance of the same XPC service, the older
-  //           first. A per-client XPC service whose client has gone stays parked (on the
+  //   tier 0, below 12%: an instance of an XPC service that two newer ones of the same
+  //           service have followed. A per-client XPC service whose client has gone stays parked (on the
   //           tablet: twenty SetStoreUpdateService processes, a gigabyte between them).
-  //   tier 1, below 9%:  any other XPC service (launchd starts it again when asked).
+  //   (tier 1, any other XPC service, is not used: a single instance may be one the screen
+  //   relies on, such as ViewBridge's remote views or authd behind an unlock dialog.)
   //   tier 2, below 8%:  on-demand extensions (.appex), but not the wallpaper's: shed at 12%
   //           as before, System Settings' panes (Wi-Fi, Bluetooth, Sound...) were gone a second
   //           after they opened, and the desktop turned grey.
@@ -502,14 +503,16 @@ void shed_under_pressure() {
       const bool keep_xpc = gp.find("audio") != std::string_view::npos || gp.find("Audio") != std::string_view::npos ||
                             gp.find("VTDecoder") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos;
       if (gp.find(".xpc/") != std::string_view::npos && !keep_xpc && !protected_daemon(p.path)) {
-        // Another, newer instance of the same service: this one is a duplicate.
-        bool newer = false;
+        // Two newer instances of the same service at least: this one has piled up (the two
+        // newest are kept, for clients that may be on the screen).
+        int newer = 0;
         for (auto& q : g->procs)
-          if (&q != &p && q.used && !q.exited && q.host_pid > 0 && q.pid > p.pid && !strcmp(q.path, p.path)) {
-            newer = true;
-            break;
-          }
-        tier = newer ? 0 : 1;
+          if (&q != &p && q.used && !q.exited && q.host_pid > 0 && q.pid > p.pid && !strcmp(q.path, p.path))
+            ++newer;
+        // Only one that has piled up: a single instance of a service may be one the screen is
+        // using (ViewBridge's remote views in System Settings, authd behind an unlock dialog).
+        if (newer < 2) continue;
+        tier = 0;
       } else if (gp.find(".appex/") != std::string_view::npos) {
         tier = gp.find("Wallpaper") != std::string_view::npos ? 3 : 2;  // the desktop's picture last
       } else if (severe && !protected_daemon(p.path) &&

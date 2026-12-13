@@ -667,7 +667,57 @@ uint64_t slot_near(uint64_t site) {
   return page;
 }
 
+// One instruction for another in place, anywhere in the guest's code (the cache, dyld, the
+// programs, the Metal bundle): for an instruction whose plain form does exactly what the
+// software here does for it.
+void patch_word(uint64_t site, uint32_t insn, uint32_t plain) {
+  if (!plain || !vm::range_in_guest(site, 4)) return;
+  while (g_patch_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  do {
+    if (!g_keep_read) read_keep();
+    if (site >= g_keep_lo && site < g_keep_hi) break;
+    uint32_t now;
+    memcpy(&now, reinterpret_cast<const void*>(site), 4);
+    if (now != insn) break;  // another thread was first
+    if (vm::write_code(site, &plain, 4)) g_patched.fetch_add(1, std::memory_order_relaxed);
+  } while (false);
+  g_patch_lock.clear(std::memory_order_release);
+}
+
+// The plain form of a pointer-authentication instruction, or 0: with the address keys off
+// (as ikernel has them, and as address_pac() does them in software) an authenticated branch
+// is the plain branch, PAC/AUT/XPAC leave their register alone and LDRAA is a plain load.
+// The same rewrite fwprep makes in the shared cache (tools/fwprep/cache.go: plainPauth), for
+// the code it does not reach: dyld, the programs, and the Metal bundle, whose every return
+// (RETAB) was a trap.
+uint32_t plain_pauth(uint32_t w) {
+  if (w == 0xD65F0BFFu || w == 0xD65F0FFFu) return 0xD65F03C0u;  // RETAA/RETAB -> RET
+  const uint32_t branch = w & 0xFFDFF800u;
+  if (branch == 0xD71F0800u || (branch == 0xD61F0800u && (w & 0x1F) == 0x1F))
+    return 0xD61F0000u | (w & (1u << 21)) | (w & (0x1Fu << 5));  // BR/BLR Xn
+  if ((w & 0xFFFFE000u) == 0xDAC10000u || ((w & 0xFFFFE000u) == 0xDAC12000u && ((w >> 5) & 0x1F) == 0x1F) ||
+      (w & 0xFFFFFFE0u) == 0xDAC143E0u || (w & 0xFFFFFFE0u) == 0xDAC147E0u)
+    return 0xD503201Fu;  // PAC*/AUT*/XPAC* -> NOP
+  if ((w & 0xFF200400u) == 0xF8200400u) {  // LDRAA/LDRAB Xt, [Xn, #imm]{!}
+    const uint32_t rn = (w >> 5) & 0x1F, rt = w & 0x1F;
+    const int32_t off = (static_cast<int32_t>((w >> 12) & 0x1FF) - static_cast<int32_t>((w >> 13) & 0x200)) * 8;
+    if (w & (1u << 11)) {  // pre-index, written back
+      if (rn == rt || off < -256 || off > 255) return 0;
+      return 0xF8400C00u | (static_cast<uint32_t>(off) & 0x1FF) << 12 | rn << 5 | rt;
+    }
+    if (off >= 0) return 0xF9400000u | static_cast<uint32_t>(off / 8) << 10 | rn << 5 | rt;
+    if (off >= -256) return 0xF8400000u | (static_cast<uint32_t>(off) & 0x1FF) << 12 | rn << 5 | rt;
+  }
+  return 0;
+}
+
 void patch_site(uint64_t site, uint32_t insn) {
+  const uint32_t op = insn & 0xffffffe0u;
+  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0 -> mrs xN, CNTVCT_EL0
+    patch_word(site, insn, 0xd53be040u | (insn & 31u));
+    return;
+  }
   if (g_patch_off || site < vm::kSharedRegionBase || site >= vm::kNestingStart) return;
   while (g_patch_lock.test_and_set(std::memory_order_acquire)) {
   }
@@ -677,12 +727,6 @@ void patch_site(uint64_t site, uint32_t insn) {
     uint32_t now;
     memcpy(&now, reinterpret_cast<const void*>(site), 4);
     if (now != insn) break;  // another thread was first
-    const uint32_t op = insn & 0xffffffe0u;
-    if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0 -> mrs xN, CNTVCT_EL0
-      const uint32_t v = 0xd53be040u | (insn & 31u);
-      if (vm::write_code(site, &v, 4)) g_patched.fetch_add(1, std::memory_order_relaxed);
-      break;
-    }
     if ((insn & 0x3f200c00u) != 0x19000000u) break;
     const unsigned size = insn >> 30, opc = (insn >> 22) & 3;
     if ((size == 3 && opc >= 2) || (size == 2 && opc == 3)) break;
@@ -805,21 +849,36 @@ bool emulate(ucontext_t* uc) {
     }
   }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
-  if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
-    return jscvt(m, insn);
-  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
-    return sha3(m, insn);
+  if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
+    if (!jscvt(m, insn)) return false;
+    count_trap();
+    return true;
+  }
+  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u) {
+    if (!sha3(m, insn)) return false;
+    count_trap();
+    return true;
+  }
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
     const unsigned rm = (insn >> 16) & 31;
     if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
     m.pc += 4;
+    count_trap();
     return true;
   }
-  if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
-    return ldapr(m, insn);
-  return g_address_pac && address_pac(m, insn);
+  if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u) {
+    if (!ldapr(m, insn)) return false;
+    count_trap();
+    return true;
+  }
+  if (!g_address_pac) return false;
+  const uint64_t site = m.pc;
+  if (!address_pac(m, insn)) return false;
+  count_trap();
+  patch_word(site, insn, plain_pauth(insn));
+  return true;
 }
 
 }  // namespace idroid::isa_compat
