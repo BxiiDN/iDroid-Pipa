@@ -49,6 +49,10 @@ final class LogShare {
         File home = Kernel.home(c);
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
+            // Where each process of the system stands, before its log is read: the host's view
+            // of every process of this app's, then each guest thread's call and stack, which
+            // ikernel writes to its log on kDumpSignal (SIGPWR, signals.cpp).
+            text(out, "processes.txt", processes());
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             logcat(out);
@@ -84,6 +88,82 @@ final class LogShare {
      * and when each file was last written. A log is not always this boot's: gpu-probe.log is
      * written by the first-run guide alone, so after an update it is still the older version's.
      */
+    /**
+     * This app's processes (the system shows an app only its own in /proc): each one's command
+     * line, state and kernel wait, and its threads' too; then kDumpSignal to each of ikernel's,
+     * whose threads write what they are in (the guest's call, its stack by image and offset)
+     * to ikernel.log, which is read after this. A blocked system shows where it waits.
+     */
+    private static String processes() {
+        StringBuilder s = new StringBuilder();
+        int me = android.os.Process.myPid();
+        java.util.List<Integer> guests = new java.util.ArrayList<>();
+        int threads = 0;
+        File[] all = new File("/proc").listFiles();
+        if (all == null) return "no /proc\n";
+        Arrays.sort(all, (a, b) -> Long.compare(number(a.getName()), number(b.getName())));
+        for (File p : all) {
+            long pid = number(p.getName());
+            if (pid <= 0) continue;
+            String cmd = proc(new File(p, "cmdline")).replace('\0', ' ').trim();
+            if (cmd.isEmpty()) continue;
+            s.append(pid).append(pid == me ? " (this app) " : " ").append(cmd).append('\n');
+            s.append("  state ").append(field(proc(new File(p, "stat")), 2))
+                    .append(" wchan ").append(proc(new File(p, "wchan"))).append('\n');
+            File[] tasks = new File(p, "task").listFiles();
+            if (tasks != null) {
+                Arrays.sort(tasks, (a, b) -> Long.compare(number(a.getName()), number(b.getName())));
+                for (File t : tasks) {
+                    threads++;
+                    s.append("    ").append(t.getName()).append(' ').append(proc(new File(t, "comm")).trim())
+                            .append(" state ").append(field(proc(new File(t, "stat")), 2))
+                            .append(" wchan ").append(proc(new File(t, "wchan")).trim())
+                            .append(" syscall ").append(proc(new File(t, "syscall")).trim()).append('\n');
+                }
+            }
+            if (pid != me && cmd.contains("libikernel.so")) guests.add((int) pid);
+        }
+        for (int pid : guests) {
+            try {
+                android.system.Os.kill(pid, 30);  // kDumpSignal (SIGPWR)
+            } catch (android.system.ErrnoException e) {
+                s.append("kill ").append(pid).append(": ").append(e.getMessage()).append('\n');
+            }
+        }
+        // Each process sends it on to its threads one at a time, 20 ms apart: wait for them.
+        if (!guests.isEmpty()) android.os.SystemClock.sleep(Math.min(15000, 1000 + 25L * threads));
+        s.append(guests.size()).append(" of ikernel's processes asked for their threads (ikernel.log)\n");
+        return s.toString();
+    }
+
+    private static long number(String name) {
+        try {
+            return Long.parseLong(name);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** A /proc file's text (its size says 0: read to its end), or "?" where it cannot be read. */
+    private static String proc(File f) {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            for (int n; (n = in.read(buf)) > 0 && b.size() < 65536; ) b.write(buf, 0, n);
+            return b.toString("UTF-8");
+        } catch (IOException | RuntimeException e) {
+            return "?";
+        }
+    }
+
+    /** Field `i` (from 0) of a /proc stat line, counted after the command's parentheses. */
+    private static String field(String stat, int i) {
+        int close = stat.lastIndexOf(')');
+        if (close < 0) return "?";
+        String[] f = stat.substring(close + 1).trim().split(" ");
+        return i - 2 >= 0 && i - 2 < f.length ? f[i - 2] : "?";
+    }
+
     private static String listing(File home) {
         StringBuilder s = new StringBuilder("files/:\n");
         File[] files = home.listFiles();

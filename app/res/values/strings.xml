@@ -154,6 +154,9 @@
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
+    <string name="settings_detailed_log">Detailed log</string>
+    <string name="settings_detailed_log_on">The log names what the system asked for and did not get (from the next start)</string>
+    <string name="settings_detailed_log_off">Only faults and the system\'s own messages are logged</string>
     <string name="settings_mac_touch">Direct touch (experimental)</string>
     <string name="settings_mac_touch_on">The pointer goes where you touch: touch to click, move to drag, two fingers to scroll, a two-finger tap to right-click</string>
     <string name="settings_mac_touch_off">The screen is a trackpad: move the pointer with one finger, tap to click, two fingers to scroll, a two-finger tap to right-click</string>

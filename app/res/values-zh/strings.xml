@@ -152,6 +152,9 @@
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
+    <string name="settings_detailed_log">详细日志</string>
+    <string name="settings_detailed_log_on">日志记录系统请求但未得到的内容（下次启动起）</string>
+    <string name="settings_detailed_log_off">只记录故障和系统自身的消息</string>
     <string name="settings_mac_touch">直接触控（实验性）</string>
     <string name="settings_mac_touch_on">指针移到触摸位置：轻触点按，移动拖拽，双指滚动，双指轻触为右键</string>
     <string name="settings_mac_touch_off">屏幕作为触控板：单指移动指针，轻触点按，双指滚动，双指轻触为右键</string>

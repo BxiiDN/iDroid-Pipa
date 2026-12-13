@@ -252,6 +252,13 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
+        boolean detailed = DetailedLog.on(this);
+        ui.switchRow(g, getString(R.string.settings_detailed_log),
+                getString(detailed ? R.string.settings_detailed_log_on : R.string.settings_detailed_log_off), detailed,
+                (button, checked) -> {
+                    DetailedLog.set(this, checked);
+                    button.post(this::render);
+                });
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));

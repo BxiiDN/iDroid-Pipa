@@ -108,6 +108,10 @@ final class Kernel {
             cmd.add("--panel-port");
             cmd.add(String.valueOf(port));
         }
+        if (DetailedLog.on(c) && !extra.contains("--log")) {
+            cmd.add("--log");
+            cmd.add("missing");  // what ikernel does not answer, for Share logs (DetailedLog)
+        }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));

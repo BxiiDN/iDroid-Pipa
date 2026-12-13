@@ -8,6 +8,7 @@
 #include <linux/seccomp.h>
 #include <fcntl.h>
 #include <time.h>
+#include <cstdio>
 #include <cstdlib>
 #include <signal.h>
 #include <sys/auxv.h>
@@ -699,11 +700,17 @@ ThreadHost* current_thread() {
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
 
+namespace {
+void describe_guest_pc(uint64_t pc, char* out, size_t cap);
+}  // namespace
+
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
     uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    char where[160];
+    describe_guest_pc(ret & 0x0000007FFFFFFFFFull, where, sizeof where);
+    logf("  frame %2d %#llx%s", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull), where);
     if (next <= fp) break;
     fp = next;
   }
@@ -784,6 +791,59 @@ void log_crash_messages() {
     }
   }
 }
+
+namespace {
+
+// Which image of the shared cache holds a guest address, for the thread dump (kDumpSignal):
+// "libsystem_kernel.dylib+0x1234", or "" where none does (the program, dyld, a JIT region).
+// The images' list is read once per process; an image is the one of the highest address at or
+// below the address whose __TEXT covers it.
+struct CacheImage { uint64_t address, mod_time, inode; uint32_t path_offset, pad; };
+constexpr uint32_t kMaxImages = 8192;
+CacheImage g_images[kMaxImages];
+uint32_t g_nimages = 0;
+bool g_images_read = false;
+
+void describe_guest_pc(uint64_t pc, char* out, size_t cap) {
+  out[0] = 0;
+  const uint64_t base = loader::g_cache.base;
+  if (!base) return;
+  if (!g_images_read) {
+    g_images_read = true;
+    uint32_t images[2];  // imagesOffset, imagesCount
+    if (!read_guest(base + 0x1c0, images, sizeof images)) return;
+    const uint32_t n = std::min<uint32_t>(images[1], kMaxImages);
+    if (n && read_guest(base + images[0], g_images, n * sizeof(CacheImage))) g_nimages = n;
+  }
+  const CacheImage* best = nullptr;
+  for (uint32_t i = 0; i < g_nimages; ++i)
+    if (g_images[i].address <= pc && (!best || g_images[i].address > best->address)) best = &g_images[i];
+  if (!best) return;
+  uint32_t mh[8];  // mach_header_64
+  if (!read_guest(best->address, mh, sizeof mh) || mh[0] != 0xfeedfacf) return;
+  static uint8_t cmds[4096];  // one thread at a time dumps (dump_guest_threads)
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(best->address + sizeof mh, cmds, size)) return;
+  uint64_t text_size = 0;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72 && !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16)) {
+      memcpy(&text_size, cmds + at + 32, 8);  // vmsize
+      break;
+    }
+    at += len;
+  }
+  if (pc - best->address >= text_size) return;
+  char path[256];
+  read_guest_string(base + best->path_offset, path, sizeof path);
+  const char* name = strrchr(path, '/');
+  snprintf(out, cap, " (%s+%#llx)", name ? name + 1 : path, (unsigned long long)(pc - best->address));
+}
+
+}  // namespace
 
 namespace {
 
@@ -921,9 +981,18 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
     auto& m = g->uc_mcontext;
-    logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
-         g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
-         (unsigned long long)m.regs[30], (long long)m.regs[16], (unsigned long long)m.regs[0],
+    // In a call: which one, by x16 as the trap took it (a Mach trap below 0, a BSD call above).
+    const long long call = static_cast<long long>(m.regs[16]);
+    const char* call_name = g == uc ? nullptr
+                            : call < 0 ? trap::mach_name(static_cast<int>(-call))
+                            : call > 0 ? trap::bsd_name(static_cast<int>(call)) : "syscall";
+    char at_pc[160], at_lr[160];
+    describe_guest_pc(m.pc, at_pc, sizeof at_pc);
+    describe_guest_pc(m.regs[30], at_lr, sizeof at_lr);
+    logf("ikernel: thread %d (%s pid %d): %s%s%s pc %#llx%s lr %#llx%s x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
+         g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call",
+         call_name ? " " : "", call_name ? call_name : "", (unsigned long long)m.pc, at_pc,
+         (unsigned long long)m.regs[30], at_lr, call, (unsigned long long)m.regs[0],
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
     log_guest_frames(m.regs[29]);
   }
