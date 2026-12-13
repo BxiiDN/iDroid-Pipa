@@ -19,7 +19,7 @@
 
 ---
 
-> **iDroid-Pipa** is a fork of iDroid for the Xiaomi Pad 6 (Snapdragon 870, Adreno 650) that
+> **macDroid** (this repository, iDroid-Pipa) is a fork of iDroid for the Xiaomi Pad 6 (Snapdragon 870, Adreno 650) that
 > runs macOS on a MacBook Air only, at the tablet's own 2880×1800, with the touchscreen as a
 > trackpad or (experimental) direct touch. The iPhone, iPad and Apple Watch systems are
 > removed. What differs from upstream, and what is still untested on the device:

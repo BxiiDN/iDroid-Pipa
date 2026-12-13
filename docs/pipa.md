@@ -1,6 +1,6 @@
-# iDroid-Pipa: macOS on the Xiaomi Pad 6
+# macDroid (iDroid-Pipa): macOS on the Xiaomi Pad 6
 
-This fork of [iDroid](https://github.com/tiann/iDroid) is set up for one device, the Xiaomi
+macDroid, this fork of [iDroid](https://github.com/tiann/iDroid) is set up for one device, the Xiaomi
 Pad 6 (`pipa`: Snapdragon 870, Kryo 585 = Cortex-A77 + A55, Adreno 650, 8 GB LPDDR5,
 256 GB UFS 3.1, 2880×1800 panel), and runs one system on it: macOS on a MacBook Air.
 
@@ -14,6 +14,7 @@ Pad 6 (`pipa`: Snapdragon 870, Kryo 585 = Cortex-A77 + A55, Adreno 650, 8 GB LPD
 | Kernel floor without PAuth | Linux 5.10 | Linux 4.19, the Pad 6's `msm-4.19` (`Setup.kernelNeeded`) |
 | Fileports without `pidfd_getfd` (Linux < 5.6) | reopened through `/proc`: files only | handed over by the sender's own fileport server (SCM_RIGHTS over an abstract Unix socket): sockets too, and the same open file (`kernel/bsd_misc.cpp`) |
 | Update check, source link | `tiann/iDroid` | `BxiiDN/iDroid-Pipa` |
+| App name, package, icon | iDroid, `dev.idroid.panel`, the robot with the apple | macDroid, `com.bxiidn.macdroid`, macDroid's own icon (`app/res/mipmap-*`, `drawable-nodpi/macdroid_logo.png`); the boot picture is that icon (`BootAnimation.java`) |
 
 ## The Pad 6's hardware, as iDroid needs it
 
@@ -45,5 +46,5 @@ As upstream: `.github/workflows/apk.yml` builds the APK on GitHub's `xcode-27` r
 fork, GitHub Actions must first be enabled (the repository's *Actions* tab). Without the
 `ANDROID_KEYSTORE` secret each build is signed with a key made for the run, so one build does
 not install over another; add a key of your own as that secret to keep updates installing.
-This fork still uses upstream's package name (`dev.idroid.panel`), app name and icon; before
+This fork still uses upstream's package name (`com.bxiidn.macdroid`), app name and icon; before
 publishing a release give it a name, icon and package of its own ([TRADEMARKS.md](../TRADEMARKS.md)).
