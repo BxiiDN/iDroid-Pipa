@@ -601,6 +601,7 @@ std::atomic_flag g_patch_lock = ATOMIC_FLAG_INIT;
 uint64_t g_keep_lo, g_keep_hi;  // corecrypto's __TEXT
 bool g_keep_read;
 std::atomic<uint64_t> g_traps{0}, g_patched{0};
+bool g_rewrite_pauth;  // --rewrite-pauth
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
   const int64_t rel = static_cast<int64_t>(to - from) >> 2;
@@ -718,8 +719,8 @@ uint32_t plain_pauth(uint32_t w) {
 
 void patch_site(uint64_t site, uint32_t insn) {
   const uint32_t op = insn & 0xffffffe0u;
-  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0 -> mrs xN, CNTVCT_EL0
-    patch_word(site, insn, 0xd53be040u | (insn & 31u));
+  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0 -> mrs xN, CNTVCT_EL0 (in the shared region only)
+    if (site >= vm::kSharedRegionBase && site < vm::kNestingStart) patch_word(site, insn, 0xd53be040u | (insn & 31u));
     return;
   }
   if (g_patch_off || site < vm::kSharedRegionBase || site >= vm::kNestingStart || vm::in_ro_cache(site, 4)) return;
@@ -784,6 +785,8 @@ void reset() {
   g_patched.store(0, std::memory_order_relaxed);
   g_patch_lock.clear(std::memory_order_release);
 }
+
+void set_rewrite_pauth(bool on) { g_rewrite_pauth = on; }
 
 void reset_after_fork() { g_patch_lock.clear(std::memory_order_release); }
 
@@ -881,7 +884,9 @@ bool emulate(ucontext_t* uc) {
   const uint64_t site = m.pc;
   if (!address_pac(m, insn)) return false;
   count_trap();
-  patch_word(site, insn, plain_pauth(insn));
+  // Off by default: with it on, the tablet's boot looped (the logo, a cursor on black, the
+  // logo again) after it had reached the desktop without it. Settings turns it on to try.
+  if (g_rewrite_pauth) patch_word(site, insn, plain_pauth(insn));
   return true;
 }
 

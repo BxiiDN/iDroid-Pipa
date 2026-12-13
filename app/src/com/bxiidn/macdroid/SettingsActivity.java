@@ -188,6 +188,18 @@ public final class SettingsActivity extends Activity {
                         MacTouch.setDirect(this, checked);
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
+            for (String[] x : new String[][] {{MacExperiments.SOUND, "sound"}, {MacExperiments.FAST_CODE, "fast"}}) {
+                final String key = x[0];
+                final boolean sound = x[1].equals("sound");
+                boolean xon = MacExperiments.on(this, key);
+                ui.switchRow(g, getString(sound ? R.string.settings_mac_sound : R.string.settings_mac_fast_code),
+                        getString(sound ? (xon ? R.string.settings_mac_sound_on : R.string.settings_mac_sound_off)
+                                        : (xon ? R.string.settings_mac_fast_code_on : R.string.settings_mac_fast_code_off)),
+                        xon, (button, checked) -> {
+                            MacExperiments.set(this, key, checked);
+                            button.post(this::render);
+                        });
+            }
             final int width = Device.macWidth(this);
             row(g, getString(R.string.settings_mac_resolution), macResolutionLabel(width), v -> chooseMacResolution(width));
             ui.footer(g, current.words(getString(R.string.display_next_boot)));

@@ -35,10 +35,15 @@ final class GuestFiles {
             // The speaker's driver built for macOS (scripts/build-audio.sh), where macOS's audio
             // server looks for third-party drivers.
             File hal = new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver");
-            copy(c, "assets/audio-mac/iDroidAudio.driver/", hal);
-            // The app's umask (0077) leaves what it makes to itself alone: macOS's audio server
-            // runs as _coreaudiod, and has to read the driver and look through its folders.
-            openUp(new File(root, "Library/Audio"));
+            if (MacExperiments.on(c, MacExperiments.SOUND)) {
+                copy(c, "assets/audio-mac/iDroidAudio.driver/", hal);
+                // The app's umask (0077) leaves what it makes to itself alone: macOS's audio
+                // server runs as _coreaudiod, and has to read the driver and look through its
+                // folders.
+                openUp(new File(root, "Library/Audio"));
+            } else {
+                deleteTree(hal);  // Settings: sound off, macOS as it boots without it
+            }
             daemonJobs(c, root);
             timeZone(root);
             registry(c, root);
@@ -210,6 +215,12 @@ final class GuestFiles {
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
      */
+    private static void deleteTree(File f) {
+        File[] in = f.listFiles();
+        if (in != null) for (File e : in) deleteTree(e);
+        if (f.exists() && !f.delete()) Log.w(TAG, "cannot remove " + f);
+    }
+
     /** Readable (and folders searchable) by every guest user, all the way down. */
     private static void openUp(File f) {
         if (!f.exists()) return;
