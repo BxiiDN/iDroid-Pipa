@@ -24,7 +24,7 @@ Pad 6 (`pipa`: Snapdragon 870, Kryo 585 = Cortex-A77 + A55, Adreno 650, 8 GB LPD
 | Linux kernel | 4.19 | the floor above |
 | Memory | 8 GB | Android reports a little less than 8 GB; the guide wants 6 GiB |
 | Storage | 256 GB | macOS's download is ~25.6 GB; the whole install wants 65 GB free |
-| GPU | Adreno 650 | the device's Vulkan driver is tried first; where it is below metal2vulkan's floor the app falls back to Mesa's Turnip, which the APK carries and which drives the a6xx |
+| GPU | Adreno 650 | Qualcomm's driver on the Pad 6 is below metal2vulkan's floor (Vulkan below 1.3); Mesa's Turnip, which the APK carries, draws instead. Turnip gives `storageBuffer8BitAccess` (which the floor needs) only on the a7xx, whose hardware has 8-bit storage access: `gpu/patches/mesa/prepare.sh` emulates it on the a6xx (8-bit SSBO loads as aligned 32-bit loads and shifts, stores as pairs of 32-bit atomics) |
 | Screen | 2880×1800, touch | macOS is drawn at 2880×1800, landscape, with the sensor choosing which way round |
 
 ## Not tested yet
@@ -38,7 +38,7 @@ still open and need a device's logs (Settings → Share logs) to settle:
 - the fileport server on 4.19 (Android's seccomp and SELinux policy for the app);
 - direct touch: whether macOS's event system takes the absolute (digitizer puck) events;
   if the pointer does not follow the finger, turn *Direct touch* off;
-- Turnip on the Adreno 650 at 2880×1800.
+- Turnip on the Adreno 650 at 2880×1800, with the emulated 8-bit storage.
 
 ## Building
 
