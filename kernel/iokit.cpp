@@ -1490,6 +1490,10 @@ struct HidService {
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
+  // A reader that missed its wake-up: the queue's head when it was last woken, and when.
+  uint32_t woken_head = 0;
+  uint64_t woken_ns = 0;
+  uint32_t full_told = 0, kicks = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1582,6 +1586,21 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
+// A full queue: its reader is not taking events (the log says so, a few times), and is woken
+// again in case it missed the word.
+void hid_full(HidService& d, uint32_t head, uint32_t tail) {
+  if (d.full_told++ < 4)
+    logf("ikernel: HID queue of usage %#x/%#x full (head %u, tail %u): an event is lost", d.usage_page, d.usage,
+         head, tail);
+  const uint64_t now = now_ns();
+  if (now - d.woken_ns > 250000000ull) {
+    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
+    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    d.woken_head = head;
+    d.woken_ns = now;
+  }
+}
+
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue || !d.notify_port) {
     static int told;
@@ -1604,20 +1623,39 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
       memcpy(entries + 4, data, size);
       new_tail = entry;
     } else {
-      return;  // full: the event is lost
+      hid_full(d, head, tail);  // full: the event is lost
+      return;
     }
   } else if (head - tail > entry) {
     memcpy(entries + tail, &size, 4);
     memcpy(entries + tail + 4, data, size);
     new_tail = tail + entry;
   } else {
+    hid_full(d, head, tail);
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
+  head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
+  const uint64_t now = now_ns();
+  bool wake = tail == head;  // it was empty: the reader drained it and waits for word
+  if (!wake && head == d.woken_head && now - d.woken_ns > 250000000ull) {
+    // Not empty, and its reader has taken nothing since it was last woken a quarter of a
+    // second ago: that wake-up went astray (or came before the reader listened). Again.
+    wake = true;
+    if (d.kicks++ < 6)
+      logf("ikernel: HID queue of usage %#x/%#x not read for %llu ms (head %u, tail %u): waking its reader again",
+           d.usage_page, d.usage, (unsigned long long)((now - d.woken_ns) / 1000000), head, tail);
+  }
+  if (wake) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    const uint64_t r = ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    d.woken_head = head;
+    d.woken_ns = now;
+    static int failed;
+    if (r && failed++ < 8)
+      logf("ikernel: HID queue of usage %#x/%#x: waking its reader at port %#x failed: %#llx", d.usage_page,
+           d.usage, d.notify_port, (unsigned long long)r);
   }
 }
 
@@ -2130,16 +2168,26 @@ void direct_from_host(HidService& p, const hostlink::Input& in) {
 // What became of the host's touches, in the log: the first ones and then one in 400, with the
 // service they are for and whether its client has a queue and a port. Lock held.
 void note_touch(const hostlink::Input& in) {
-  static uint32_t seen;
+  static uint32_t seen, keys;
+  if (in.kind == hostlink::Input::kKey && keys++ < 12) {
+    const HidService* k = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
+    logf("ikernel: key %#x %s -> %s (head %u, tail %u), port %u", in.a, in.b ? "down" : "up", k ? "keyboard" : "no service",
+         k && k->queue ? __atomic_load_n(&k->queue[1], __ATOMIC_ACQUIRE) : 0,
+         k && k->queue ? __atomic_load_n(&k->queue[2], __ATOMIC_ACQUIRE) : 0, k ? k->notify_port : 0);
+  }
   if (in.kind != hostlink::Input::kTouch) return;
   ++seen;
   if (seen > 24 && seen % 400) return;
   const HidService* t = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
   const HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
   const HidService* d = t ? t : p;
-  logf("ikernel: touch %u (host pid %d): finger %u phase %u at %.3f,%.3f -> %s, queue %s, port %u, mode %s, %zu services",
+  const uint32_t head = d && d->queue ? __atomic_load_n(&d->queue[1], __ATOMIC_ACQUIRE) : 0;
+  const uint32_t tail = d && d->queue ? __atomic_load_n(&d->queue[2], __ATOMIC_ACQUIRE) : 0;
+  logf("ikernel: touch %u (host pid %d): finger %u phase %u at %.3f,%.3f -> %s, queue %s (head %u, tail %u), port %u, "
+       "mode %s, %zu services",
        seen, static_cast<int>(getpid()), in.a, in.b, in.x, in.y, t ? "touch screen" : p ? "pointer" : "no service",
-       d && d->queue ? "mapped" : "none", d ? d->notify_port : 0, g_touch_direct ? "direct" : "trackpad", g_hid.size());
+       d && d->queue ? "mapped" : "none", head, tail, d ? d->notify_port : 0, g_touch_direct ? "direct" : "trackpad",
+       g_hid.size());
 }
 
 void input_from_host(const hostlink::Input& in) {
