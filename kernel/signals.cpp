@@ -1086,7 +1086,7 @@ bool emulate_sysreg(ucontext_t* uc) {
 // isa_compat's busiest sites): a race costs a count.
 constexpr int kProfSlots = 512;
 constexpr uint32_t kProfEvery = 2048;  // samples between reports (about 20 s of CPU)
-enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3, kProfOutside = 4, kProfInCall = 5 };
+enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3, kProfOutside = 4, kProfInCall = 5, kProfInCallFrom = 6 };
 struct ProfSlot { std::atomic<uint64_t> key; std::atomic<uint32_t> hits; };
 ProfSlot g_prof[kProfSlots];
 std::atomic<uint32_t> g_prof_samples{0};
@@ -1205,7 +1205,7 @@ void prof_report(uint32_t samples) {
     logf("  profile image %2d: %u%% %s", n + 1, most * 100 / all, name ? name + 1 : path);
   }
   for (auto& h : g_prof_image) h.store(0, std::memory_order_relaxed);
-  for (int n = 0; n < 16; ++n) {
+  for (int n = 0; n < 20; ++n) {
     int top = -1;
     uint32_t most = 0;
     for (int i = 0; i < kProfSlots; ++i) {
@@ -1226,6 +1226,9 @@ void prof_report(uint32_t samples) {
     } else if (kind == kProfInCall) {
       describe_host_pc(at, where, sizeof where);
       logf("  profile %2d: %u%% in a call, ikernel at %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfInCallFrom) {
+      describe_host_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% in a call, from ikernel %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
     } else if (kind == kProfOutside) {
       logf("  profile %2d: %u%% guest outside the cache, %#llx..+16 MiB", n + 1, most * 100 / all,
            (unsigned long long)at);
@@ -1272,6 +1275,9 @@ void profile_sample(ucontext_t* uc) {
     key = kProfCall << 60 | static_cast<uint64_t>((call + 0x10000) & 0xFFFFF);
     // And where in ikernel the call is (the host pc: ikernel's code, or a Linux call's stub).
     prof_note(kProfInCall << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1)));
+    // In a libc stub (syscall, read, sendmsg...): who called it, from lr (the stubs are leaves).
+    const uint64_t lr = uc->uc_mcontext.regs[30];
+    if (lr && !vm::in_guest(lr)) prof_note(kProfInCallFrom << 60 | ((lr & ~0x3Full) & ((1ull << 60) - 1)));
   } else {
     key = kProfHost << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1));
   }
