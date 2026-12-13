@@ -156,7 +156,8 @@ jobs:
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          # (A fork has no tags of its own until its first release: no tag is not a missing part.)
+          if grep '^build-apk.sh: no' build/apk.log | grep -v '^build-apk.sh: no git tag'; then exit 1; fi
           NAME=macDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=macDroid-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
