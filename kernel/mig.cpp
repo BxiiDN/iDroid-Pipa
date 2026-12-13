@@ -669,7 +669,28 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
             ll = 0;
             unsigned long long a = 0, b2 = 0, o = 0;
             char perm[8] = {};
-            if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
+            // "lo-hi perm offset ...", read by hand: sscanf over every line of a big program's
+            // map was 2% of WindowServer's time. Lines that end at or below `want` stop at hi.
+            {
+              const char* p = line;
+              auto hex = [&p](unsigned long long* v) {
+                const char* s = p;
+                unsigned long long x = 0;
+                for (;; ++p) {
+                  const char c = *p;
+                  const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                  if (d < 0) break;
+                  x = x << 4 | static_cast<unsigned>(d);
+                }
+                *v = x;
+                return p != s;
+              };
+              if (!hex(&a) || *p++ != '-' || !hex(&b2) || *p++ != ' ') continue;
+              if (b2 <= want) continue;
+              int k = 0;
+              while (k < 7 && *p && *p != ' ') perm[k++] = *p++;
+              if (k == 0 || *p++ != ' ' || !hex(&o)) continue;
+            }
             if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
             if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
             lo = a < vm::kGuestLo ? vm::kGuestLo : a;

@@ -512,6 +512,21 @@ void visit_maps(uint64_t addr, Visit visit) {
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
     int pos = 0;
+    // The line's end first, by hand: a mapping that ends at or below addr is passed over
+    // without sscanf, which over a whole big map was a cost of its own.
+    {
+      const char* p = strchr(g_maps_line, '-');
+      if (!p) return;
+      unsigned long long end = 0;
+      int digits = 0;
+      for (++p;; ++p, ++digits) {
+        const char c = *p;
+        const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (d < 0) break;
+        end = end << 4 | static_cast<unsigned>(d);
+      }
+      if (digits && *p == ' ' && end <= addr) return;
+    }
     if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
       return;
     if (hi <= addr) return;
