@@ -671,7 +671,11 @@ uint64_t slot_near(uint64_t site) {
 // programs, the Metal bundle): for an instruction whose plain form does exactly what the
 // software here does for it.
 void patch_word(uint64_t site, uint32_t insn, uint32_t plain) {
-  if (!plain || !vm::range_in_guest(site, 4)) return;
+  // Not in the shared cache's read-only ranges: exec keeps those mapped for the next program
+  // unless one was written to, and then maps the whole cache again (and rewrites it), which on
+  // every spawn after the first patch held the boot up at the logo. The cache's own are
+  // rewritten by fwprep where they can be.
+  if (!plain || !vm::range_in_guest(site, 4) || vm::in_ro_cache(site, 4)) return;
   while (g_patch_lock.test_and_set(std::memory_order_acquire)) {
   }
   do {
@@ -718,7 +722,7 @@ void patch_site(uint64_t site, uint32_t insn) {
     patch_word(site, insn, 0xd53be040u | (insn & 31u));
     return;
   }
-  if (g_patch_off || site < vm::kSharedRegionBase || site >= vm::kNestingStart) return;
+  if (g_patch_off || site < vm::kSharedRegionBase || site >= vm::kNestingStart || vm::in_ro_cache(site, 4)) return;
   while (g_patch_lock.test_and_set(std::memory_order_acquire)) {
   }
   do {
