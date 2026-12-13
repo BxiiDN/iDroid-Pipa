@@ -1553,7 +1553,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           }
         }
       }
-      ILOG(kMissing, "ioctl %#llx", (unsigned long long)a[1]);
+      if (uint64_t n = 0; log_on(Log::kMissing) && log_sampled(0x10C7000000000000ull | (a[1] & 0xFFFFFFFFull), &n))
+        logf("ioctl %#llx (time %llu)", (unsigned long long)a[1], (unsigned long long)n);
       return Sys::fail(d::ENOTTY_);
     }
 

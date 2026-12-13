@@ -1086,7 +1086,7 @@ bool emulate_sysreg(ucontext_t* uc) {
 // isa_compat's busiest sites): a race costs a count.
 constexpr int kProfSlots = 512;
 constexpr uint32_t kProfEvery = 2048;  // samples between reports (about 20 s of CPU)
-enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3, kProfOutside = 4 };
+enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3, kProfOutside = 4, kProfInCall = 5 };
 struct ProfSlot { std::atomic<uint64_t> key; std::atomic<uint32_t> hits; };
 ProfSlot g_prof[kProfSlots];
 std::atomic<uint32_t> g_prof_samples{0};
@@ -1205,7 +1205,7 @@ void prof_report(uint32_t samples) {
     logf("  profile image %2d: %u%% %s", n + 1, most * 100 / all, name ? name + 1 : path);
   }
   for (auto& h : g_prof_image) h.store(0, std::memory_order_relaxed);
-  for (int n = 0; n < 12; ++n) {
+  for (int n = 0; n < 16; ++n) {
     int top = -1;
     uint32_t most = 0;
     for (int i = 0; i < kProfSlots; ++i) {
@@ -1223,6 +1223,9 @@ void prof_report(uint32_t samples) {
     if (kind == kProfGuest) {
       describe_guest_pc(at, where, sizeof where);
       logf("  profile %2d: %u%% guest %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfInCall) {
+      describe_host_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% in a call, ikernel at %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
     } else if (kind == kProfOutside) {
       logf("  profile %2d: %u%% guest outside the cache, %#llx..+16 MiB", n + 1, most * 100 / all,
            (unsigned long long)at);
@@ -1267,6 +1270,8 @@ void profile_sample(ucontext_t* uc) {
   } else if (th && th->in_call) {
     const long long call = static_cast<long long>(th->in_call->uc_mcontext.regs[16]);
     key = kProfCall << 60 | static_cast<uint64_t>((call + 0x10000) & 0xFFFFF);
+    // And where in ikernel the call is (the host pc: ikernel's code, or a Linux call's stub).
+    prof_note(kProfInCall << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1)));
   } else {
     key = kProfHost << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1));
   }

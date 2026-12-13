@@ -3004,13 +3004,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      uint64_t seen = 0;
+      if (log_on(Log::kMissing) && !gpu_call && !frame_call &&
+          log_sampled(std::hash<std::string>{}(cls) ^ (uint64_t{cn.type} << 40) ^ (uint64_t{selector} << 48), &seen)) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
         logf("  io_connect_method body(%u): %s", rq.size, hex);
-        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu), call %llu", cls.c_str(), cn.type,
+             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out,
+             (unsigned long long)seen);
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
@@ -3089,7 +3092,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> so;
         int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
         if (r) {
-          if (!frame_call) ILOG(kMissing, "IOSurface method %u -> %#x", selector, r);
+          uint64_t n = 0;
+          if (!frame_call && log_on(Log::kMissing) && log_sampled(0x105F000000000000ull | selector, &n))
+            logf("IOSurface method %u -> %#x (time %llu)", selector, r, (unsigned long long)n);
           out.ret = r;
           return true;
         }

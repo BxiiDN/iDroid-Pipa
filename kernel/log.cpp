@@ -4,6 +4,7 @@
 
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cstring>
 
 #include <cstdio>
@@ -64,6 +65,26 @@ bool is_log_file(int fd, const char* path) {
   if (fstat(kLogFd, &a) != 0 || !S_ISREG(a.st_mode)) return false;
   int r = path ? stat(path, &b) : fstat(fd, &b);
   return r == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+bool log_sampled(uint64_t key, uint64_t* seen) {
+  // An approximate table (a race costs a line, never a crash); a key that finds no room is
+  // always said, as before.
+  struct Slot { std::atomic<uint64_t> key; std::atomic<uint64_t> count; };
+  static Slot table[512];
+  uint64_t h = (key + 1) * 0x9E3779B97F4A7C15ull;
+  for (int probe = 0; probe < 8; ++probe, h += 0x632BE59BD9B4E019ull) {
+    Slot& s = table[(h >> 55) % 512];
+    uint64_t cur = s.key.load(std::memory_order_relaxed);
+    if (cur == 0 && !s.key.compare_exchange_strong(cur, key + 1, std::memory_order_relaxed) && cur != key + 1)
+      continue;
+    if (cur != 0 && cur != key + 1) continue;
+    const uint64_t n = s.count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (seen) *seen = n;
+    return n <= 4 || (n & (n - 1)) == 0;
+  }
+  if (seen) *seen = 0;
+  return true;
 }
 
 void vlogf(const char* fmt, va_list ap) {
