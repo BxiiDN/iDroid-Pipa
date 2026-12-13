@@ -326,6 +326,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   iosurface::reset();
   gpu::reset();
   isa_compat::reset();
+  profile_exec();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;

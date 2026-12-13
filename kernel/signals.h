@@ -87,6 +87,17 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+
+// --profile (Settings: Profile for logs, off by default): every guest thread has a timer on its
+// own CPU time that sends it kProfSignal each 10 ms of it; the handler notes where the thread
+// is (guest code, a system call, or ikernel's own code) and every 2048 samples the process logs
+// where its time went. Only guest threads take the signal, as kDumpSignal; SA_RESTART.
+inline constexpr int kProfSignal = 62;  // a real-time signal no guest signal maps to
+void set_profile(bool on);
+// The calling thread's timer (a new thread, or the one thread left after a fork, at exec).
+void profile_thread_start();
+// A new program (exec): its own counts, and the timer of the thread that runs it.
+void profile_exec();
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into

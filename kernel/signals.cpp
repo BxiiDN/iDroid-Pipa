@@ -48,7 +48,36 @@ namespace {
 // Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
 // ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
 thread_local ThreadHost* g_tls_th = nullptr;
+bool g_profile;                          // --profile
+thread_local timer_t g_prof_timer;       // this thread's, while g_prof_timer_pid is this process
+thread_local pid_t g_prof_timer_pid = 0;
+
+void profile_thread_stop() {
+  if (g_prof_timer_pid && g_prof_timer_pid == getpid()) timer_delete(g_prof_timer);
+  g_prof_timer_pid = 0;
+}
 }  // namespace
+
+void set_profile(bool on) { g_profile = on; }
+
+void profile_thread_start() {
+  if (!g_profile) return;
+  if (g_prof_timer_pid == getpid()) return;  // this thread's timer is running
+  sigevent sev{};
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = kProfSignal;
+  sev._sigev_un._tid = static_cast<pid_t>(gettid());  // sigev_notify_thread_id
+  timer_t t;
+  if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &t) != 0) return;
+  itimerspec every{};
+  every.it_interval.tv_nsec = every.it_value.tv_nsec = 10 * 1000 * 1000;
+  if (timer_settime(t, 0, &every, nullptr) != 0) {
+    timer_delete(t);
+    return;
+  }
+  g_prof_timer = t;
+  g_prof_timer_pid = getpid();
+}
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
@@ -69,7 +98,8 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
+      lsig == kProfSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -82,6 +112,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kProfSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -100,6 +131,7 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kProfSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -610,6 +642,7 @@ void thread_retire() {
   ThreadHost* th = current_thread();
   if (!th) return;
   dump_signal_mask(SIG_BLOCK);
+  profile_thread_stop();
   live_remove(th);
   RetiredHold h;
   if (g_nretired == kMaxRetired) {
@@ -679,6 +712,7 @@ ThreadHost* thread_prepare() {
   ss.ss_size = kSize - ThreadHost::kAltStackOffset;
   if (sigaltstack(&ss, nullptr) != 0) fatal("sigaltstack");
   dump_signal_mask(SIG_UNBLOCK);
+  profile_thread_start();
   if (th->host_tid == getpid()) {
     th->guest_sigmask = read_host_sigmask_darwin();
   } else {
@@ -1046,6 +1080,120 @@ bool emulate_sysreg(ucontext_t* uc) {
   return true;
 }
 
+// ---- --profile ----------------------------------------------------------------------------
+// A sample is a place: guest code (its 64-byte line), a system call (by its number) or
+// ikernel's own code (its 64-byte line). The table is approximate (space-saving, as
+// isa_compat's busiest sites): a race costs a count.
+constexpr int kProfSlots = 512;
+constexpr uint32_t kProfEvery = 2048;  // samples between reports (about 20 s of CPU)
+enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3 };
+struct ProfSlot { std::atomic<uint64_t> key; std::atomic<uint32_t> hits; };
+ProfSlot g_prof[kProfSlots];
+std::atomic<uint32_t> g_prof_samples{0};
+std::atomic<uint32_t> g_prof_kind[4];
+std::atomic<bool> g_prof_logging{false};
+
+void prof_note(uint64_t key) {
+  uint64_t h = key * 0x9E3779B97F4A7C15ull;
+  ProfSlot* least = nullptr;
+  uint32_t least_hits = ~0u;
+  for (int probe = 0; probe < 8; ++probe) {
+    ProfSlot& e = g_prof[(h >> 55) % kProfSlots];
+    uint64_t cur = e.key.load(std::memory_order_relaxed);
+    if (cur == key) {
+      e.hits.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    if (cur == 0 && e.key.compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
+      e.hits.store(1, std::memory_order_relaxed);
+      return;
+    }
+    const uint32_t hits = e.hits.load(std::memory_order_relaxed);
+    if (hits < least_hits) {
+      least_hits = hits;
+      least = &e;
+    }
+    h += 0x632BE59BD9B4E019ull;
+  }
+  if (!least) return;
+  least->key.store(key, std::memory_order_relaxed);
+  least->hits.store(least_hits + 1, std::memory_order_relaxed);
+}
+
+// The report: the shares of guest code, calls and ikernel, then the places most sampled.
+void prof_report(uint32_t samples) {
+  const char* exe = strrchr(g_exe_path, '/');
+  const uint32_t g = g_prof_kind[kProfGuest].exchange(0), c = g_prof_kind[kProfCall].exchange(0),
+                 k = g_prof_kind[kProfHost].exchange(0);
+  const uint32_t all = g + c + k ? g + c + k : 1;
+  logf("ikernel: profile (%s, %u samples of 10 ms CPU): guest code %u%%, in system calls %u%%, ikernel %u%%",
+       exe ? exe + 1 : g_exe_path, samples, g * 100 / all, c * 100 / all, k * 100 / all);
+  for (int n = 0; n < 12; ++n) {
+    int top = -1;
+    uint32_t most = 0;
+    for (int i = 0; i < kProfSlots; ++i) {
+      const uint32_t hits = g_prof[i].hits.load(std::memory_order_relaxed);
+      if (hits > most) {
+        most = hits;
+        top = i;
+      }
+    }
+    if (top < 0) break;
+    const uint64_t key = g_prof[top].key.load(std::memory_order_relaxed);
+    g_prof[top].hits.store(0, std::memory_order_relaxed);
+    const uint64_t kind = key >> 60, at = key & ((1ull << 60) - 1);
+    char where[256] = "";
+    if (kind == kProfGuest) {
+      describe_guest_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% guest %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfCall) {
+      const long long call = static_cast<long long>(at) - 0x10000;
+      const char* name = call < 0 ? trap::mach_name(static_cast<int>(-call))
+                         : call > 0 ? trap::bsd_name(static_cast<int>(call)) : "syscall";
+      logf("  profile %2d: %u%% in the call %s (%lld)", n + 1, most * 100 / all, name ? name : "?", call);
+    } else {
+      describe_host_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% ikernel %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    }
+  }
+  for (ProfSlot& e : g_prof) {
+    e.key.store(0, std::memory_order_relaxed);
+    e.hits.store(0, std::memory_order_relaxed);
+  }
+}
+
+void profile_clear() {
+  for (ProfSlot& e : g_prof) {
+    e.key.store(0, std::memory_order_relaxed);
+    e.hits.store(0, std::memory_order_relaxed);
+  }
+  for (auto& k : g_prof_kind) k.store(0, std::memory_order_relaxed);
+  g_prof_samples.store(0, std::memory_order_relaxed);
+}
+
+void profile_sample(ucontext_t* uc) {
+  const int saved = errno;
+  const uint64_t pc = uc->uc_mcontext.pc;
+  ThreadHost* th = current_thread();
+  uint64_t key;
+  if (vm::in_guest(pc)) {
+    key = kProfGuest << 60 | (pc & ~0x3Full);
+  } else if (th && th->in_call) {
+    const long long call = static_cast<long long>(th->in_call->uc_mcontext.regs[16]);
+    key = kProfCall << 60 | static_cast<uint64_t>((call + 0x10000) & 0xFFFFF);
+  } else {
+    key = kProfHost << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1));
+  }
+  g_prof_kind[key >> 60].fetch_add(1, std::memory_order_relaxed);
+  prof_note(key);
+  const uint32_t n = g_prof_samples.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n % kProfEvery == 0 && !g_prof_logging.exchange(true)) {
+    prof_report(kProfEvery);
+    g_prof_logging.store(false);
+  }
+  errno = saved;
+}
+
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
@@ -1117,6 +1265,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   uint64_t pc = uc->uc_mcontext.pc;
   if (sig == kDumpSignal) {
     dump_guest_threads(si, uc);
+    return;
+  }
+  if (sig == kProfSignal) {
+    profile_sample(uc);
     return;
   }
   if (sig == kSuspendSignal) {
@@ -1281,6 +1433,7 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  if (sigaction(kProfSignal, &sa, nullptr) != 0) fatal("sigaction %d", kProfSignal);
   dump_signal_mask(SIG_BLOCK);
 }
 
@@ -1603,6 +1756,12 @@ void install_seccomp() {
   // TSYNC: every thread of the process gets the filter.
   if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0)
     fatal("seccomp: %s", strerror(errno));
+}
+
+void profile_exec() {
+  if (!g_profile) return;
+  profile_clear();
+  profile_thread_start();
 }
 
 }  // namespace idroid

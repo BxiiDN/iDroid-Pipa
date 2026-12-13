@@ -191,8 +191,11 @@ public final class SettingsActivity extends Activity {
             final int[][] texts = {
                     {R.string.settings_mac_sound, R.string.settings_mac_sound_on, R.string.settings_mac_sound_off},
                     {R.string.settings_mac_fast_code, R.string.settings_mac_fast_code_on, R.string.settings_mac_fast_code_off},
-                    {R.string.settings_mac_fast_cf, R.string.settings_mac_fast_cf_on, R.string.settings_mac_fast_cf_off}};
-            final String[] keys = {MacExperiments.SOUND, MacExperiments.FAST_CODE, MacExperiments.FAST_CF};
+                    {R.string.settings_mac_fast_cf, R.string.settings_mac_fast_cf_on, R.string.settings_mac_fast_cf_off},
+                    {R.string.settings_mac_spotlight, R.string.settings_mac_spotlight_on, R.string.settings_mac_spotlight_off},
+                    {R.string.settings_mac_profile, R.string.settings_mac_profile_on, R.string.settings_mac_profile_off}};
+            final String[] keys = {MacExperiments.SOUND, MacExperiments.FAST_CODE, MacExperiments.FAST_CF,
+                    MacExperiments.SPOTLIGHT, MacExperiments.PROFILE};
             for (int i = 0; i < keys.length; ++i) {
                 final String key = keys[i];
                 boolean xon = MacExperiments.on(this, key);

@@ -18,6 +18,10 @@ import android.content.Context;
  *   most done in software: millions in WindowServer) run as plain instructions, with a hash of
  *   both of PACGA's inputs in place of the keyed one. (A first version, part of fast code,
  *   left the modifier out and had a Settings extension spin in libobjc: now on its own.)
+ * - Spotlight: fwprep job -spotlight, Spotlight's indexer and services left in the job cache
+ *   (search, and the Storage pane in System Settings). Its first indexing is heavy.
+ * - profile: ikernel --profile, where each program spends its CPU time, sampled and written to
+ *   the log, for finding what makes macOS slow. Costs a little.
  *
  * Read when macOS boots: a change takes effect at the next boot.
  */
@@ -26,6 +30,8 @@ final class MacExperiments {
     static final String SOUND = "mac_sound";
     static final String FAST_CODE = "mac_plain_load";
     static final String FAST_CF = "mac_plain_pacga";
+    static final String SPOTLIGHT = "mac_spotlight";
+    static final String PROFILE = "mac_profile";
 
     private MacExperiments() { }
 

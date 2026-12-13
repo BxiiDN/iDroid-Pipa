@@ -201,7 +201,11 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
+                    fwprep.getPath(), "job", "-root", root.getPath()));
+            // macOS: Spotlight's indexer kept (Settings), or pruned as before.
+            if (MacExperiments.on(c, MacExperiments.SPOTLIGHT)) cmd.add("-spotlight");
+            Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();

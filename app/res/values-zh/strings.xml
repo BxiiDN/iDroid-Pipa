@@ -171,6 +171,12 @@
     <string name="settings_mac_fast_cf">更快的 CoreFoundation（实验性）</string>
     <string name="settings_mac_fast_cf_on">CoreFoundation 的对象校验以普通指令运行</string>
     <string name="settings_mac_fast_cf_off">关：每次用软件完成（稳定方式）</string>
+    <string name="settings_mac_spotlight">Spotlight（实验性）</string>
+    <string name="settings_mac_spotlight_on">搜索和“储存空间”可用；开机后首次索引较重</string>
+    <string name="settings_mac_spotlight_off">关：不索引，无 Spotlight 搜索（轻量方式）</string>
+    <string name="settings_mac_profile">日志性能分析</string>
+    <string name="settings_mac_profile_on">日志记录每个程序的 CPU 时间花在哪里（略有开销）</string>
+    <string name="settings_mac_profile_off">关</string>
     <string name="settings_mac_touch">直接触控（实验性）</string>
     <string name="settings_mac_touch_on">指针移到触摸位置：轻触点按，移动拖拽，双指滚动，双指轻触为右键</string>
     <string name="settings_mac_touch_off">屏幕作为触控板：单指移动指针，轻触点按，双指滚动，双指轻触为右键</string>

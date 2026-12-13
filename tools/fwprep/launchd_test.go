@@ -1260,3 +1260,24 @@ func TestRefreshMacLoginHint(t *testing.T) {
 		}
 	})
 }
+
+func TestMacSpotlightSwitch(t *testing.T) {
+	defer func() { macSpotlight = false }()
+	macSpotlight = false
+	if !macDaemonOff("com.apple.metadata.mds") || !macAgentOff("com.apple.corespotlightd") {
+		t.Fatal("Spotlight off: its jobs are pruned")
+	}
+	if macPruneStamp() != macLaunchdPruneVersion {
+		t.Fatalf("stamp without Spotlight = %q", macPruneStamp())
+	}
+	macSpotlight = true
+	if macDaemonOff("com.apple.metadata.mds") || macAgentOff("com.apple.corespotlightd") {
+		t.Fatal("Spotlight on: its jobs stay")
+	}
+	if !macDaemonOff("com.apple.bluetoothd") || !macDaemonOff("com.apple.spotlightknowledged") {
+		t.Fatal("Spotlight on: the rest stays pruned")
+	}
+	if macPruneStamp() == macLaunchdPruneVersion {
+		t.Fatal("Spotlight on: the stamp differs, so the cache is made again")
+	}
+}

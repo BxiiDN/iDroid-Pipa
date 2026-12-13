@@ -780,6 +780,39 @@ func macJobProgram(job map[string]any) string {
 
 const macLaunchdPruneVersion = "mac-4\n"
 
+// macSpotlight (fwprep job -spotlight, the app's Spotlight switch, off by default): Spotlight's
+// indexer and its services stay in the job cache. Off, they are pruned as they always were
+// (indexing the whole disk costs the tablet much): Spotlight search and System Settings'
+// Storage pane, which asks Spotlight for its categories, then wait for ever.
+var macSpotlight bool
+
+var macSpotlightLabels = map[string]bool{
+	"com.apple.metadata.mds":         true,
+	"com.apple.metadata.mds.index":   true,
+	"com.apple.metadata.mds.scan":    true,
+	"com.apple.mds":                  true,
+	"com.apple.mds_stores":           true,
+	"com.apple.corespotlightd":       true,
+	"com.apple.corespotlightservice": true,
+}
+
+func macDaemonOff(label string) bool {
+	return macDisabledDaemons[label] && !(macSpotlight && macSpotlightLabels[label])
+}
+
+func macAgentOff(label string) bool {
+	return macDisabledAgents[label] && !(macSpotlight && macSpotlightLabels[label])
+}
+
+// macPruneStamp is what the stamp says for the pruning wanted now: the version, and whether
+// Spotlight is in (without it the stamp is as before, so nothing is made again for that).
+func macPruneStamp() string {
+	if macSpotlight {
+		return macLaunchdPruneVersion + "spotlight\n"
+	}
+	return macLaunchdPruneVersion
+}
+
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
 func applyMacLaunchdPruning(root string) error {
@@ -796,7 +829,7 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneVersion)); err != nil {
+	if err := writeFileAtomic(stampPath, []byte(macPruneStamp())); err != nil {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
@@ -835,7 +868,7 @@ func refreshMacLaunchd(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneVersion {
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macPruneStamp() {
 		return nil
 	}
 	return applyMacLaunchdPruning(root)
@@ -878,11 +911,11 @@ func pruneMacLaunchd(root string) error {
 			}
 			prog := macJobProgram(job)
 			if isAgent {
-				if macDisabledAgents[label] || macDisabledAgents[baseLabel] {
+				if macAgentOff(label) || macAgentOff(baseLabel) {
 					delete(lds, key)
 					continue
 				}
-			} else if macDisabledDaemons[label] {
+			} else if macDaemonOff(label) {
 				delete(lds, key)
 				continue
 			}
@@ -1015,7 +1048,7 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			baseLabel := strings.TrimSuffix(e.Name(), ".plist")
-			if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
+			if macDaemonOff(baseLabel) || macAgentOff(baseLabel) {
 				continue
 			}
 			var job map[string]any
@@ -1023,7 +1056,7 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if macDisabledDaemons[label] || macDisabledAgents[label] {
+			if macDaemonOff(label) || macAgentOff(label) {
 				continue
 			}
 			if prog := macJobProgram(job); prog != "" {
