@@ -28,6 +28,7 @@
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
+#include "fileport.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "torch.h"
@@ -252,6 +253,24 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
       return Sys::fail(d::EACCES_);
     return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
+  }
+  // Android creates a fresh report for one confirmed check. Never open a guest-provided
+  // path, create the file here, or allow later writes to follow a replacement.
+  if (!strcmp(host_path, "/dev/idroid-network-report")) {
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
+      return Sys::fail(d::EACCES_);
+    char file[path::kMax];
+    if (snprintf(file, sizeof file, "%s/../network-check.report", path::root()) >= static_cast<int>(sizeof file))
+      return Sys::fail(d::ENAMETOOLONG_);
+    int fd = open(file, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return host(fd);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        st.st_nlink != 1 || st.st_size != 0) {
+      close(fd);
+      return Sys::fail(d::EACCES_);
+    }
+    return host(fd);
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
@@ -1222,7 +1241,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || fileport::is_endpoint(fd)) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -1263,7 +1282,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
@@ -1277,7 +1296,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);

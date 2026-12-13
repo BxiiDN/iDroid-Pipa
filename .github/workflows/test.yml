@@ -86,6 +86,9 @@ jobs:
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/com/bxiidn/macdroid/PhoneDisplay.java tests/android/PhoneDisplayTest.java
+          java -cp build/host/java-classes com.bxiidn.macdroid.PhoneDisplayTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/com/bxiidn/macdroid/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes com.bxiidn.macdroid.TorchLinkTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \

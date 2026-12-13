@@ -47,6 +47,7 @@
     <string name="gpu_ok">The GPU can draw for iOS.</string>
     <string name="gpu_apps">The GPU can draw the faces and apps of the watch; the screen is put together on the processor.</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
+    <string name="gpu_old_android">Hardware rendering needs Android 11 or later. iOS will draw on the CPU.</string>
     <string name="gpu_refused">The GPU cannot draw for iOS: iOS will draw on the processor (slower).</string>
     <string name="gpu_detail_missing">The GPU probe detail was not recorded.</string>
     <string name="gpu_copy">Copy</string>
@@ -112,7 +113,7 @@
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep macDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
-    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, and use two fingers to right-click or scroll.\n• Keep macDroid open and the screen on. Better plugged in: it works the processor hard.</string>
+    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, hold still for half a second then slide to drag a window by its title bar, and use two fingers to right-click or scroll.\n• Keep macDroid open and the screen on. Better plugged in: it works the processor hard.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
@@ -160,6 +161,9 @@
     <string name="settings_mac_touch">Direct touch (experimental)</string>
     <string name="settings_mac_touch_on">The pointer goes where you touch: touch to click, move to drag, two fingers to scroll, a two-finger tap to right-click</string>
     <string name="settings_mac_touch_off">The screen is a trackpad: move the pointer with one finger, tap to click, two fingers to scroll, a two-finger tap to right-click</string>
+    <string name="settings_nav_bar">Android navigation bar</string>
+    <string name="settings_nav_bar_on">Kept shown below the screen, so a swipe up from the bottom edge always reaches iOS</string>
+    <string name="settings_nav_bar_off">Hidden; a swipe from the bottom edge can bring it back</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
@@ -167,6 +171,9 @@
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_cap60">Limit to 60 Hz</string>
+    <string name="settings_cap60_on">Draws up to 60 frames a second: steadier motion and less battery use</string>
+    <string name="settings_cap60_off">Draws as fast as this screen refreshes, up to %1$d Hz</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>

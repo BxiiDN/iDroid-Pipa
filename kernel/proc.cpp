@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -55,10 +56,12 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  fileport::before_fork();
   trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   trap::necp_after_fork();
+  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -243,7 +246,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -261,7 +264,6 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
-  shared_slot("fileports", 64 * 1024);
   shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
@@ -611,10 +613,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
-    if (desc[6] >= 8 && desc[7]) {
+    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
+      // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
+      // libsandbox) rather than built-in kernel profiles applied at exec; skipping
+      // sandbox_spawnattrs_t lets secinitd + user containermanagerd assign the user's
+      // container and apply App Sandbox after exec.
       const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
       int32_t count;
       memcpy(&count, mx + 4, 4);
@@ -849,8 +855,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
-      if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      if (type >= 0 && type <= 3 && fileport::is_endpoint(fd)) continue;
+      if (type == 2) {
+        int nfd;
+        memcpy(&nfd, act + 8, 4);
+        if (fileport::is_endpoint(nfd)) continue;
+        if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
+      } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
       // descriptor an action closes or replaces is no longer the socket it held back.
       if (type == 1) {

@@ -31,6 +31,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "proc.h"
 #include "shm.h"
 #include "signals.h"
 #include "shm.h"
@@ -1489,6 +1490,7 @@ struct HidService {
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
+  uint32_t pointer_buttons = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1499,7 +1501,7 @@ struct {
   bool moved, two_finger, dragging;
   int source;
   float start_x, start_y, last_x[2], last_y[2];
-  uint64_t last_tap_ns;
+  uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
 // Direct touch (--touch-mode direct): the pointer where the finger is. A press waits until the
 // finger travels or lifts, so that a second finger can still make it a scroll or a right click.
@@ -1582,7 +1584,12 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
+  if (!d.queue || !d.notify_port) {
+    static int told;
+    if (told++ < 8) logf("ikernel: HID event of %u bytes for usage %#x/%#x lost: %s", size, d.usage_page, d.usage,
+                         d.queue ? "no notification port" : "no queue mapped");
+    return;
+  }
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
@@ -1647,6 +1654,16 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
   uint32_t button_mask, pad;
 };
 static_assert(sizeof(HidPointerEventData) == 48);
+
+// IOHIDEventCreateButtonEvent serialized by IOHIDEventCreateData on macOS 26B131.
+struct HidButtonEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t mask, pressure;
+  uint8_t number, clicks, pad[2];
+  uint32_t state;
+};
+static_assert(sizeof(HidButtonEventData) == 32);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -1960,6 +1977,8 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   struct {
     HidEventHeader h;
     HidPointerEventData e;
+    HidEventHeader child;
+    HidButtonEventData button;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
@@ -1972,6 +1991,26 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   q.e.y = dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
+  uint32_t changed = d.pointer_buttons ^ button_mask;
+  d.pointer_buttons = button_mask;
+  if (!changed) {
+    hid_enqueue(d, &q, sizeof q.h + sizeof q.e);
+    return;
+  }
+  // IOHIDEvent::relativePointerEvent reports the transition as a child.
+  // The trackpad presses or releases one button at a time.
+  q.h.event_count = 2;
+  q.child = q.h;
+  q.child.options = kHidOptAbsolute;
+  q.button.size = sizeof q.button;
+  q.button.type = 2;
+  q.button.options = kHidOptAbsolute;
+  q.button.depth = 1;
+  q.button.mask = button_mask;
+  q.button.number = changed == 1 ? 1 : 2;
+  q.button.clicks = 1;
+  q.button.state = button_mask != 0;
+  q.button.pressure = q.button.state << 16;
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -2089,8 +2128,24 @@ void direct_from_host(HidService& p, const hostlink::Input& in) {
   }
 }
 
+// What became of the host's touches, in the log: the first ones and then one in 400, with the
+// service they are for and whether its client has a queue and a port. Lock held.
+void note_touch(const hostlink::Input& in) {
+  static uint32_t seen;
+  if (in.kind != hostlink::Input::kTouch) return;
+  ++seen;
+  if (seen > 24 && seen % 400) return;
+  const HidService* t = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+  const HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+  const HidService* d = t ? t : p;
+  logf("ikernel: touch %u (pid %d): finger %u phase %u at %.3f,%.3f -> %s, queue %s, port %u, mode %s, %zu services",
+       seen, proc::self_pid(), in.a, in.b, in.x, in.y, t ? "touch screen" : p ? "pointer" : "no service",
+       d && d->queue ? "mapped" : "none", d ? d->notify_port : 0, g_touch_direct ? "direct" : "trackpad", g_hid.size());
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  note_touch(in);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       if (in.kind == hostlink::Input::kDisconnected) {
@@ -2110,15 +2165,15 @@ void input_from_host(const hostlink::Input& in) {
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
-      // tap-and-drag, two-finger right-click, and two-finger scroll.
+      // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
       if (g_touch_direct) {
         direct_from_host(*p, in);
         return;
       }
       if (in.kind == hostlink::Input::kDisconnected) {
-        if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
+        if (g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_trackpad.down[0] = g_trackpad.down[1] = g_trackpad.dragging = false;
+          g_trackpad = {};
         }
         return;
       }
@@ -2132,11 +2187,12 @@ void input_from_host(const hostlink::Input& in) {
         else if (g_touch_rotate == 270) { *out_dx = raw_dy; *out_dy = -raw_dx; }
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
+      const uint64_t when = in.time_ns ? in.time_ns : now_ns();
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          uint64_t now_ns = in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0);
-          bool drag = (fi == 0 && g_trackpad.last_tap_ns && now_ns > g_trackpad.last_tap_ns &&
-                       now_ns - g_trackpad.last_tap_ns < 300'000'000ULL);
+          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
@@ -2168,7 +2224,16 @@ void input_from_host(const hostlink::Input& in) {
         if (fi == 0) {
           const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
           const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
+          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+            // A title bar can consume tap-and-drag as a double click. Start a
+            // single press only when a stationary hold turns into motion.
+            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
+                when - g_trackpad.down_ns >= 350'000'000ULL) {
+              pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+              g_trackpad.dragging = true;
+            }
+            g_trackpad.moved = true;
+          }
         }
         if (g_trackpad.two_finger) {
           if (fi == 0 && std::abs(dy) > 0.5) {
@@ -2190,7 +2255,7 @@ void input_from_host(const hostlink::Input& in) {
             const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
             pointer_from_host(*p, 0.0, 0.0, btn, in.time_ns);
             pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : (in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0));
+            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
           } else {
             g_trackpad.last_tap_ns = 0;
           }
@@ -2199,8 +2264,15 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
-    g_ringer_on = in.b != 0;
-    if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone)) enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    // Only emit a HID transition when the switch actually moves: PanelLink sends the
+    // current ringer position on every reconnect (such as reopening the app), and
+    // re-enqueuing an unchanged position injects a spurious ringer event into iOS (#1103).
+    const bool ring = in.b != 0;
+    if (ring != g_ringer_on) {
+      g_ringer_on = ring;
+      if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone))
+        enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
     HidService* d = (page == kUsagePageKeyboard)

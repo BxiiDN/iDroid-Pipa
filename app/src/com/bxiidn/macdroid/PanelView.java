@@ -1126,9 +1126,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    /** Touches noted in the log (Share logs): the first ones, then one in 200. */
+    private int touchesNoted;
+
     private boolean touch(MotionEvent e) {
-        if (link == null) return false;
         int action = e.getActionMasked();
+        if (action != MotionEvent.ACTION_MOVE || touchesNoted < 40 || touchesNoted % 200 == 0) {
+            android.util.Log.i("macDroid", "touch " + touchesNoted + ": action " + action + " pointers " + e.getPointerCount()
+                    + " at " + (int) e.getX() + "," + (int) e.getY() + (link == null ? ", no link" : "")
+                    + (splashStart != 0 ? ", under the boot picture" : "") + (waking ? ", waking" : ""));
+        }
+        ++touchesNoted;
+        if (link == null) return false;
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {

@@ -773,13 +773,13 @@ void describe_host_pc(uint64_t pc, char* out, size_t cap) {
 void log_host_frames(uint64_t pc, uint64_t fp) {
   char where[256];
   describe_host_pc(pc, where, sizeof where);
-  logf("  host pc %#llx%s", (unsigned long long)pc, where);
+  logf("  [t%d] host pc %#llx%s", static_cast<int>(gettid()), (unsigned long long)pc, where);
   for (int i = 0; i < 16 && fp && !(fp & 7); ++i) {
     uint64_t f[2];
     iovec local = {f, sizeof f}, remote = {reinterpret_cast<void*>(fp), sizeof f};
     if (process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) != sizeof f) break;
     describe_host_pc(f[1], where, sizeof where);
-    logf("  host frame %2d %#llx%s", i, (unsigned long long)f[1], where);
+    logf("  [t%d] host frame %2d %#llx%s", static_cast<int>(gettid()), i, (unsigned long long)f[1], where);
     if (f[0] <= fp) break;
     fp = f[0];
   }
@@ -796,7 +796,7 @@ void log_guest_frames(uint64_t fp) {
     uint64_t next = f[0], ret = f[1];
     char where[160];
     describe_guest_pc(ret & 0x0000007FFFFFFFFFull, where, sizeof where);
-    logf("  frame %2d %#llx%s", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull), where);
+    logf("  [t%d] frame %2d %#llx%s", static_cast<int>(gettid()), i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull), where);
     if (next <= fp) break;
     fp = next;
   }
@@ -1084,11 +1084,12 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     char at_pc[160], at_lr[160];
     describe_guest_pc(m.pc, at_pc, sizeof at_pc);
     describe_guest_pc(m.regs[30], at_lr, sizeof at_lr);
-    logf("ikernel: thread %d (%s pid %d): %s%s%s pc %#llx%s lr %#llx%s x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
+    logf("ikernel: thread %d (%s pid %d): %s%s%s pc %#llx%s lr %#llx%s x16 %lld x0 %#llx x1 %#llx x2 %#llx x3 %#llx x4 %#llx", self,
          g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call",
          call_name ? " " : "", call_name ? call_name : "", (unsigned long long)m.pc, at_pc,
          (unsigned long long)m.regs[30], at_lr, call, (unsigned long long)m.regs[0],
-         (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
+         (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+         (unsigned long long)m.regs[4]);
     log_guest_frames(m.regs[29]);
     // In a call: where ikernel itself is in it (what a call that does not return waits on).
     if (g != uc) log_host_frames(uc->uc_mcontext.pc, uc->uc_mcontext.regs[29]);
@@ -1168,14 +1169,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
   if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
-      pc != reinterpret_cast<uint64_t>(si->si_addr) &&
-      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  if (sig == SIGSEGV &&
+      memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault accessing a guest word in store32 or cas32 returns -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
-      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
-      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
-    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
   if (!vm::in_guest(pc)) {

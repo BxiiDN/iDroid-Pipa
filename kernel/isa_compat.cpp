@@ -20,7 +20,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -204,7 +204,7 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
 // sysctl say what the host has, so code that asks first takes its own path; these are for
 // code compiled to use them without asking. ----
 
-bool g_ilrcpc, g_flagm, g_flagm2, g_sb, g_dit, g_sha3, g_frint, g_fhm, g_fcma;
+bool g_ilrcpc, g_flagm, g_flagm2, g_sb, g_dit, g_frint, g_fhm, g_fcma;
 thread_local uint64_t t_dit;  // PSTATE.DIT as the guest set it (nothing to do on the host)
 
 uint32_t nzcv(const mcontext_t& m) { return static_cast<uint32_t>(m.pstate >> 28) & 15; }
@@ -605,9 +605,10 @@ void init() {
   g_fcma = !(hwcap & HWCAP_FCMA);
   if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s", g_jscvt ? " JSCVT" : "",
-         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "");
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -644,6 +645,8 @@ bool emulate(ucontext_t* uc) {
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
+  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
+    return sha3(m, insn);
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;

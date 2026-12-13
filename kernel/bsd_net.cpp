@@ -922,6 +922,7 @@ struct NecpDescriptor {
   struct Fd {
     int number;
     bool clofork;
+    bool fileport = false;
     bool operator==(int fd) const { return number == fd; }
   };
   struct Unmap {
@@ -1162,39 +1163,62 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   };
   Nameserver servers[4];
   int nservers = 0;
+  auto add_server = [&](const char* ip_in) {
+    if (nservers >= 4) return;
+    char ip[96];
+    snprintf(ip, sizeof ip, "%s", ip_in);
+    in_addr v4{};
+    if (inet_pton(AF_INET, ip, &v4) == 1) {
+      auto* sa = reinterpret_cast<sockaddr_in*>(&servers[nservers].addr);
+      sa->sin_family = AF_INET;
+      sa->sin_port = htons(53);
+      sa->sin_addr = v4;
+      servers[nservers].len = sizeof(sockaddr_in);
+      servers[nservers].family = AF_INET;
+      ++nservers;
+      return;
+    }
+    uint32_t scope = 0;
+    if (char* pct = strchr(ip, '%')) {
+      *pct = 0;
+      scope = if_nametoindex(pct + 1);
+      if (!scope) return;
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, ip, &v6) == 1) {
+      auto* sa6 = reinterpret_cast<sockaddr_in6*>(&servers[nservers].addr);
+      sa6->sin6_family = AF_INET6;
+      sa6->sin6_port = htons(53);
+      sa6->sin6_addr = v6;
+      sa6->sin6_scope_id = scope;
+      servers[nservers].len = sizeof(sockaddr_in6);
+      servers[nservers].family = AF_INET6;
+      ++nservers;
+    }
+  };
+  // The app publishes the default network's DNS servers (NetworkLink): on Android the
+  // resolver socket above is not connectable from an app UID, and there is no
+  // /etc/resolv.conf, so these are the only usable servers on phones. The companion
+  // app change withholds this file's servers while Private DNS is active on the
+  // default network, so strict Private DNS never falls back to plaintext UDP here.
+  {
+    char pathbuf[path::kMax + 32];
+    snprintf(pathbuf, sizeof pathbuf, "%s/../network-dns", path::root());
+    if (FILE* f = fopen(pathbuf, "r")) {
+      char line[128];
+      while (nservers < 4 && fgets(line, sizeof line, f)) {
+        char ip[96];
+        if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+      }
+      fclose(f);
+    }
+  }
   if (FILE* f = fopen("/etc/resolv.conf", "r")) {
     char line[256];
     while (nservers < 4 && fgets(line, sizeof line, f)) {
       char ip[96];
       if (sscanf(line, " nameserver %95s", ip) != 1) continue;
-      in_addr v4{};
-      if (inet_pton(AF_INET, ip, &v4) == 1) {
-        auto* sa = reinterpret_cast<sockaddr_in*>(&servers[nservers].addr);
-        sa->sin_family = AF_INET;
-        sa->sin_port = htons(53);
-        sa->sin_addr = v4;
-        servers[nservers].len = sizeof(sockaddr_in);
-        servers[nservers].family = AF_INET;
-        ++nservers;
-        continue;
-      }
-      uint32_t scope = 0;
-      if (char* pct = strchr(ip, '%')) {
-        *pct = 0;
-        scope = if_nametoindex(pct + 1);
-        if (!scope) continue;
-      }
-      in6_addr v6{};
-      if (inet_pton(AF_INET6, ip, &v6) == 1) {
-        auto* sa6 = reinterpret_cast<sockaddr_in6*>(&servers[nservers].addr);
-        sa6->sin6_family = AF_INET6;
-        sa6->sin6_port = htons(53);
-        sa6->sin6_addr = v6;
-        sa6->sin6_scope_id = scope;
-        servers[nservers].len = sizeof(sockaddr_in6);
-        servers[nservers].family = AF_INET6;
-        ++nservers;
-      }
+      add_server(ip);
     }
     fclose(f);
   }
@@ -1354,10 +1378,10 @@ void net_fd_closed(int fd) {
   }
 }
 
-void necp_duplicated(int from, int to, bool clofork) {
+void necp_duplicated(int from, int to, bool clofork, bool fileport) {
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
-  if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork});
+  if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
 }
 
 // Darwin's FD_CLOFORK (sys/fcntl.h) has no Linux fcntl counterpart.
@@ -1389,6 +1413,9 @@ void necp_reset(NecpReset how) {
   std::vector<int> closing;
   for (auto& desc : g_necp) {
     std::erase_if(desc.fds, [&](const auto& f) {
+      // fileport owns its private duplicate across exec and has already closed
+      // it in a forked child. Only remove the child's bookkeeping here.
+      if (f.fileport) return how != NecpReset::Exec;
       bool drop = how == NecpReset::Exec ? (fcntl(f.number, F_GETFD) & FD_CLOEXEC) : f.clofork;
       if (!drop) return false;
       closing.push_back(f.number);
@@ -1483,6 +1510,9 @@ Sys resolve4(const uint64_t* a) {
     }
   }
   close(fd);
+  // Only an unreachable resolver socket falls back: a connected dnsproxyd that
+  // answers nothing (a negative answer, or strict Private DNS refusing plain
+  // queries) is Android's answer to respect, not a cue to retry over UDP.
   if (!used_android_dns) {
     resolve4_linux_dns(name, a[5], gp<uint8_t>(a[2]), cap, len);
   }

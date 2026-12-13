@@ -3,6 +3,7 @@
 package com.bxiidn.macdroid;
 
 import android.content.Context;
+import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
