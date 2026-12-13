@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <string.h>
 #include <unistd.h>
+#include <TargetConditionals.h>
 
 enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream };
 enum { kSpeaker, kActuator, kDeviceCount };  // the devices, as the arrays below have them
@@ -69,6 +70,24 @@ static const AudioStreamBasicDescription kFormat = {
     .mChannelsPerFrame = kChannels,
     .mBitsPerChannel = 16,
 };
+
+// What the audio server mixes in. iOS's mixes in the device's own 16-bit format; macOS's HAL
+// mixes in 32-bit float for a plug-in's stream (its virtual format), which the driver turns
+// into the 16-bit samples the link carries.
+#if TARGET_OS_OSX
+static const AudioStreamBasicDescription kMixFormat = {
+    .mSampleRate = kSampleRate,
+    .mFormatID = kAudioFormatLinearPCM,
+    .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+    .mBytesPerPacket = kChannels * 4,
+    .mFramesPerPacket = 1,
+    .mBytesPerFrame = kChannels * 4,
+    .mChannelsPerFrame = kChannels,
+    .mBitsPerChannel = 32,
+};
+#else
+#define kMixFormat kFormat
+#endif
 
 // The actuator's: the same but for its one channel.
 static const AudioStreamBasicDescription kActuatorFormat = {
@@ -341,8 +360,13 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
+          PUT(AudioStreamBasicDescription, index == kActuator ? *format : kMixFormat);
         case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, *format);
-        case kAudioStreamPropertyAvailableVirtualFormats:
+        case kAudioStreamPropertyAvailableVirtualFormats: {
+          const AudioStreamRangedDescription kFormats[1] = {
+              {index == kActuator ? *format : kMixFormat, {kSampleRate, kSampleRate}}};
+          return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
+        }
         case kAudioStreamPropertyAvailablePhysicalFormats: {
           const AudioStreamRangedDescription kFormats[1] = {{*format, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
@@ -426,7 +450,9 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
       const AudioStreamBasicDescription* f = inData;
-      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : &kFormat;
+      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat
+                                               : address->mSelector == kAudioStreamPropertyVirtualFormat ? &kMixFormat
+                                                                                                          : &kFormat;
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
@@ -581,7 +607,21 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
   if (stream != kObjStream) return kAudioHardwareNoError;
   // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
   // is a cycle lost: this thread does not wait.
+#if TARGET_OS_OSX
+  // The float mix, as the link's 16-bit samples (clipped), a cycle's worth at a time.
+  if (gSpeaker >= 0) {
+    static int16_t samples[4096 * kChannels];
+    const float* mix = mainBuffer;
+    UInt32 n = frames > 4096 ? 4096 : frames;
+    for (UInt32 i = 0; i < n * kChannels; ++i) {
+      float v = mix[i] * 32767.0f;
+      samples[i] = (int16_t)(v > 32767.0f ? 32767.0f : v < -32768.0f ? -32768.0f : v);
+    }
+    write(gSpeaker, samples, (size_t)n * kBytesPerFrame);
+  }
+#else
   if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+#endif
   return kAudioHardwareNoError;
 }
 
