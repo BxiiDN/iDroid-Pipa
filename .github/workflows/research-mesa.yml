@@ -14,8 +14,10 @@ jobs:
           set -x
           PIN=$(awk '$1=="mesa"{print $3}' gpu/sources.lock)
           git init -q m && cd m && git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
-          git fetch -q --depth 1 origin $PIN && git checkout -q FETCH_HEAD
-          show() { echo "=== $1 $2"; sed -n "$2p" "$1" | cat -n | sed "s/^/   /"; }
+          for t in 1 2 3 4; do git fetch -q --depth 1 origin $PIN && break; sleep 10; done
+          git checkout -q FETCH_HEAD
+          set +x
+          show() { echo "=== $1 $2"; awk -v r="$2" 'BEGIN{split(r,x,",")} NR>=x[1]&&NR<=x[2]{printf "%5d| %s\n",NR,$0}' "$1"; }
           show src/freedreno/common/freedreno_devices.py 140,262
           show src/freedreno/common/freedreno_devices.py 520,562
           show src/freedreno/common/freedreno_devices.py 690,800
