@@ -22,6 +22,8 @@
 #include "log.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::isa_compat {
 namespace {
 
@@ -779,6 +781,49 @@ void note_site(uint64_t pc, uint32_t insn) {
   }
 }
 
+// Reads guest memory without faulting here (process_vm_readv): false where nothing is mapped.
+bool peek(uint64_t addr, void* to, size_t n) {
+  iovec local{to, n};
+  iovec remote{reinterpret_cast<void*>(addr), n};
+  const int saved = errno;
+  const bool ok = process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+  errno = saved;
+  return ok;
+}
+
+// The Mach-O image an address outside the cache is in, from its header (found by going back
+// a page at a time, at most 64 MiB): the program itself, or a library's install name, or a
+// bundle.
+void image_of(uint64_t pc, char* out, size_t cap) {
+  for (uint64_t at = pc & ~(vm::kPage - 1), steps = 0; steps < 4096 && at >= vm::kPage; at -= vm::kPage, ++steps) {
+    uint32_t mh[8];
+    if (!peek(at, mh, sizeof mh)) return;
+    if (mh[0] != 0xFEEDFACFu) continue;
+    const char* kind = mh[3] == 2 ? "the program" : mh[3] == 8 ? "a bundle" : mh[3] == 6 ? "a library" : mh[3] == 7 ? "dyld" : "an image";
+    char name[200] = "";
+    uint8_t cmds[8192];
+    const uint32_t size = mh[5] < sizeof cmds ? mh[5] : sizeof cmds;
+    if (mh[3] == 6 && peek(at + 32, cmds, size)) {
+      for (uint32_t off = 0, k = 0; k < mh[4] && off + 8 <= size; ++k) {
+        uint32_t cmd, len;
+        memcpy(&cmd, cmds + off, 4);
+        memcpy(&len, cmds + off + 4, 4);
+        if (len < 8 || len > size - off) break;
+        if (cmd == 0xD && len > 24) {  // LC_ID_DYLIB: the name's offset at +8
+          uint32_t name_off;
+          memcpy(&name_off, cmds + off + 8, 4);
+          if (name_off < len) snprintf(name, sizeof name, " %.*s", static_cast<int>(len - name_off), cmds + off + name_off);
+          break;
+        }
+        off += len;
+      }
+    }
+    snprintf(out, cap, " (outside the cache: %s%s%s%s+%#llx)", kind, name, mh[3] == 2 ? " " : "",
+             mh[3] == 2 ? g_exe_path : "", (unsigned long long)(pc - at));
+    return;
+  }
+}
+
 // The cache image `pc` is in and its offset (" (QuartzCore+0x1234)"), or where it is otherwise.
 void name_site(uint64_t pc, char* out, size_t cap) {
   snprintf(out, cap, " (%s)", vm::in_ro_cache(pc, 4) ? "shared cache" : "outside the cache");
@@ -797,6 +842,7 @@ void name_site(uint64_t pc, char* out, size_t cap) {
         const char* name = strrchr(path, '/');
         snprintf(out, cap, " (outside the cache: %s+%#llx)", *path ? (name ? name + 1 : path) : "anonymous",
                  (unsigned long long)(pc - lo + off));
+        if (!*path) image_of(pc, out, cap);
         break;
       }
       fclose(f);

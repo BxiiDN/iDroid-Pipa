@@ -12,6 +12,7 @@
 #include "isa_compat.h"
 namespace idroid {
 uint32_t g_log_mask = 0;
+char g_exe_path[1024] = "isa-test";
 char g_log_only[256];
 void logf(const char* fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }
 [[noreturn]] void fatal(const char* fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); abort(); }
