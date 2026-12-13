@@ -1086,12 +1086,69 @@ bool emulate_sysreg(ucontext_t* uc) {
 // isa_compat's busiest sites): a race costs a count.
 constexpr int kProfSlots = 512;
 constexpr uint32_t kProfEvery = 2048;  // samples between reports (about 20 s of CPU)
-enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3 };
+enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3, kProfOutside = 4 };
 struct ProfSlot { std::atomic<uint64_t> key; std::atomic<uint32_t> hits; };
 ProfSlot g_prof[kProfSlots];
 std::atomic<uint32_t> g_prof_samples{0};
-std::atomic<uint32_t> g_prof_kind[4];
+std::atomic<uint32_t> g_prof_kind[5];
 std::atomic<bool> g_prof_logging{false};
+// Guest samples by cache image (its index in the cache's own list), and outside the cache by
+// 16 MiB region: where the guest's time goes, however spread over each image's code.
+std::atomic<uint32_t> g_prof_image[kMaxImages];
+uint64_t g_prof_starts[kMaxImages];  // the images' addresses, sorted
+uint16_t g_prof_index[kMaxImages];   // their indexes in the cache's list
+uint32_t g_prof_nstarts = 0;
+std::atomic<int> g_prof_images_state{0};  // 0 not read, 1 being read, 2 read
+uint64_t g_prof_cache_lo, g_prof_cache_hi;
+CacheImage g_prof_list[kMaxImages];  // the cache's own list, for the images' paths
+uint32_t g_prof_nlist = 0;
+
+void prof_read_images() {
+  int expect = 0;
+  if (!g_prof_images_state.compare_exchange_strong(expect, 1)) return;
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2];
+  uint32_t n = 0;
+  CacheImage* list = g_prof_list;
+  if (base && read_guest(base + 0x1c0, images, sizeof images)) {
+    n = std::min<uint32_t>(images[1], kMaxImages);
+    if (!n || !read_guest(base + images[0], list, n * sizeof(CacheImage))) n = 0;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    g_prof_starts[i] = list[i].address;
+    g_prof_index[i] = static_cast<uint16_t>(i);
+  }
+  // Insertion sort, by address (the list is nearly sorted already).
+  for (uint32_t i = 1; i < n; ++i) {
+    const uint64_t a = g_prof_starts[i];
+    const uint16_t x = g_prof_index[i];
+    uint32_t j = i;
+    for (; j > 0 && g_prof_starts[j - 1] > a; --j) {
+      g_prof_starts[j] = g_prof_starts[j - 1];
+      g_prof_index[j] = g_prof_index[j - 1];
+    }
+    g_prof_starts[j] = a;
+    g_prof_index[j] = x;
+  }
+  g_prof_nstarts = n;
+  g_prof_nlist = n;
+  g_prof_cache_lo = base;
+  g_prof_cache_hi = base + loader::g_cache.size;
+  g_prof_images_state.store(2);
+}
+
+// The cache image a guest pc is in (by the list), or -1 (outside the cache).
+int prof_image_of(uint64_t pc) {
+  if (g_prof_images_state.load(std::memory_order_acquire) != 2) return -1;
+  if (pc < g_prof_cache_lo || pc >= g_prof_cache_hi || !g_prof_nstarts || pc < g_prof_starts[0]) return -1;
+  uint32_t lo = 0, hi = g_prof_nstarts;
+  while (hi - lo > 1) {
+    const uint32_t mid = (lo + hi) / 2;
+    if (g_prof_starts[mid] <= pc) lo = mid;
+    else hi = mid;
+  }
+  return g_prof_index[lo];
+}
 
 void prof_note(uint64_t key) {
   uint64_t h = key * 0x9E3779B97F4A7C15ull;
@@ -1128,6 +1185,26 @@ void prof_report(uint32_t samples) {
   const uint32_t all = g + c + k ? g + c + k : 1;
   logf("ikernel: profile (%s, %u samples of 10 ms CPU): guest code %u%%, in system calls %u%%, ikernel %u%%",
        exe ? exe + 1 : g_exe_path, samples, g * 100 / all, c * 100 / all, k * 100 / all);
+  // The images, busiest first.
+  for (int n = 0; n < 10 && g_prof_images_state.load() == 2; ++n) {
+    int top = -1;
+    uint32_t most = 0;
+    for (uint32_t i = 0; i < g_prof_nstarts; ++i) {
+      const uint32_t hits = g_prof_image[i].load(std::memory_order_relaxed);
+      if (hits > most) {
+        most = hits;
+        top = static_cast<int>(i);
+      }
+    }
+    if (top < 0) break;
+    g_prof_image[top].store(0, std::memory_order_relaxed);
+    char path[256] = "";
+    if (static_cast<uint32_t>(top) < g_prof_nlist)
+      read_guest_string(loader::g_cache.base + g_prof_list[top].path_offset, path, sizeof path);
+    const char* name = strrchr(path, '/');
+    logf("  profile image %2d: %u%% %s", n + 1, most * 100 / all, name ? name + 1 : path);
+  }
+  for (auto& h : g_prof_image) h.store(0, std::memory_order_relaxed);
   for (int n = 0; n < 12; ++n) {
     int top = -1;
     uint32_t most = 0;
@@ -1146,6 +1223,9 @@ void prof_report(uint32_t samples) {
     if (kind == kProfGuest) {
       describe_guest_pc(at, where, sizeof where);
       logf("  profile %2d: %u%% guest %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfOutside) {
+      logf("  profile %2d: %u%% guest outside the cache, %#llx..+16 MiB", n + 1, most * 100 / all,
+           (unsigned long long)at);
     } else if (kind == kProfCall) {
       const long long call = static_cast<long long>(at) - 0x10000;
       const char* name = call < 0 ? trap::mach_name(static_cast<int>(-call))
@@ -1168,6 +1248,8 @@ void profile_clear() {
     e.hits.store(0, std::memory_order_relaxed);
   }
   for (auto& k : g_prof_kind) k.store(0, std::memory_order_relaxed);
+  for (auto& h : g_prof_image) h.store(0, std::memory_order_relaxed);
+  g_prof_images_state.store(0);
   g_prof_samples.store(0, std::memory_order_relaxed);
 }
 
@@ -1178,6 +1260,10 @@ void profile_sample(ucontext_t* uc) {
   uint64_t key;
   if (vm::in_guest(pc)) {
     key = kProfGuest << 60 | (pc & ~0x3Full);
+    if (g_prof_images_state.load(std::memory_order_relaxed) == 0) prof_read_images();
+    const int image = prof_image_of(pc);
+    if (image >= 0) g_prof_image[image].fetch_add(1, std::memory_order_relaxed);
+    else prof_note(kProfOutside << 60 | (pc & ~0xFFFFFFull));
   } else if (th && th->in_call) {
     const long long call = static_cast<long long>(th->in_call->uc_mcontext.regs[16]);
     key = kProfCall << 60 | static_cast<uint64_t>((call + 0x10000) & 0xFFFFF);
