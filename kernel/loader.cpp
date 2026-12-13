@@ -547,10 +547,11 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
-// --plain-load: the PACGA of the cache images that trap on it most, as LSL Xd, Xn, #32 (the
-// software does the rest the same way: isa_compat::set_plain_pacga). CoreFoundation's were
-// over 17 million traps in WindowServer alone, a check of each CF object it touches. Done
-// where the cache is mapped, before its ranges are kept, as the fast-svc rewrite is.
+// --plain-pacga: the PACGA of the cache images that trap on it most go to a stand-in of 6
+// instructions (isa_compat::pacga_stand_in: what the software does for the rest), each in a
+// slot of a page beside the image that ends in a B back. CoreFoundation's were over 17 million
+// traps in WindowServer alone, a check of each CF object it touches. Done where the cache is
+// mapped, before its ranges are kept, as the fast-svc rewrite is; the pages are kept with them.
 void patch_shared_cache_pacga() {
   if (!isa_compat::plain_pacga()) return;
   const uint64_t base = g_cache.base;
@@ -559,7 +560,9 @@ void patch_shared_cache_pacga() {
   memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
   if (images[1] > 20000) return;
   static const char* const kImages[] = {"/CoreFoundation", "/Foundation", "/libobjc.A.dylib"};
+  constexpr uint64_t kSlot = 28;  // 6 instructions and the B back
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  size_t total = 0;
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
@@ -575,6 +578,7 @@ void patch_shared_cache_pacga() {
     memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
     if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
     const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    std::vector<uint64_t> sites;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
       uint32_t cmd = rd<uint32_t>(cmds + at), clen = rd<uint32_t>(cmds + at + 4);
       if (clen < 8 || clen > mh[5] - at) break;
@@ -585,17 +589,48 @@ void patch_shared_cache_pacga() {
           const uint64_t saddr = rd<uint64_t>(sect + 32), ssize = rd<uint64_t>(sect + 40);
           if (!(rd<uint32_t>(sect + 64) & 0x80000400u)) continue;
           const auto* w = reinterpret_cast<const uint32_t*>(saddr);
+          uint32_t seq[6];
           for (uint64_t i = 0; i < ssize / 4; ++i) {
-            if ((w[i] & 0xffe0fc00u) == 0x9ac03000u) word_patches.emplace_back(saddr + i * 4, isa_compat::plain_word(w[i]));
+            if (isa_compat::pacga_stand_in(w[i], seq)) sites.push_back(saddr + i * 4);
           }
         }
       }
       at += clen;
     }
+    if (sites.empty()) continue;
+    std::sort(sites.begin(), sites.end());
+    const uint64_t tramp_len = vm::round_up(sites.size() * kSlot);
+    const uint64_t tramp = alloc_trampoline_near(sites.front(), sites.back() + 4, tramp_len);
+    if (!tramp) continue;
+    void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED) continue;
+    std::vector<std::pair<uint64_t, uint32_t>> branches;
+    bool ok = true;
+    for (size_t i = 0; i < sites.size() && ok; ++i) {
+      const uint64_t slot = tramp + i * kSlot;
+      auto* tw = reinterpret_cast<uint32_t*>(slot);
+      uint32_t b_to = 0;
+      ok = isa_compat::pacga_stand_in(*reinterpret_cast<const uint32_t*>(sites[i]), tw) &&
+           encode_b(slot + 24, sites[i] + 4, &tw[6]) && encode_b(sites[i], slot, &b_to);
+      branches.emplace_back(sites[i], b_to);
+    }
+    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + tramp_len);
+    if (!ok || mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
+      munmap(mem, tramp_len);
+      continue;
+    }
+    vm::mark(tramp, tramp_len, true);
+    if (g_nro_ranges < kMaxRoRanges) {
+      g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
+    } else {
+      g_cache_overflow = true;
+    }
+    word_patches.insert(word_patches.end(), branches.begin(), branches.end());
+    total += sites.size();
   }
-  const size_t n = word_patches.size();
   patch_pages_words(word_patches);
-  logf("ikernel: plain-load: %zu PACGA in CoreFoundation, Foundation and libobjc made plain", n);
+  logf("ikernel: plain-pacga: %zu PACGA in CoreFoundation, Foundation and libobjc to the stand-in", total);
 }
 
 }  // namespace
@@ -673,7 +708,7 @@ void map_shared_cache(const char* guest_dir) {
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
-  if (g_plain_load) patch_shared_cache_pacga();
+  patch_shared_cache_pacga();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;

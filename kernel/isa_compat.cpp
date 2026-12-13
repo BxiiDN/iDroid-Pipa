@@ -605,7 +605,7 @@ uint64_t g_keep_lo, g_keep_hi;  // corecrypto's __TEXT
 bool g_keep_read;
 std::atomic<uint64_t> g_traps{0}, g_patched{0};
 bool g_rewrite_pauth;  // --rewrite-pauth
-bool g_plain_pacga;    // --plain-load: PACGA as LSL Xd, Xn, #32 (see set_plain_pacga)
+bool g_plain_pacga;    // --plain-pacga (see set_plain_pacga)
 uint64_t g_dyld_lo, g_dyld_hi;  // where this program's dyld is, for the log
 std::atomic<uint64_t> g_plain_at_load{0};  // words the loader made plain (--plain-load)
 
@@ -955,12 +955,31 @@ void reset() {
 }
 
 void set_rewrite_pauth(bool on) { g_rewrite_pauth = on; }
-uint32_t plain_word(uint32_t w) {
-  if (plain_pacga() && (w & 0xffe0fc00u) == 0x9ac03000u) return 0xD3607C00u | (w & 0x3FFu);  // LSL Xd, Xn, #32
-  return plain_pauth(w);
-}
+uint32_t plain_word(uint32_t w) { return plain_pauth(w); }
 void set_plain_pacga(bool on) { g_plain_pacga = on; }
 bool plain_pacga() { return g_plain_pacga && g_generic_pac; }
+
+uint64_t pacga_value(uint64_t n, uint64_t m) {
+  uint64_t t = m ^ (n >> 32 | n << 32);
+  t ^= 0x5555555555555555ull;
+  t ^= t << 32;
+  t ^= t >> 19;
+  t ^= t << 13;
+  return t & 0xffffffff00000000ull;
+}
+
+bool pacga_stand_in(uint32_t insn, uint32_t out[6]) {
+  if ((insn & 0xffe0fc00u) != 0x9ac03000u) return false;
+  const uint32_t d = insn & 31, n = (insn >> 5) & 31, m = (insn >> 16) & 31;
+  if (d == 31 || m == 31) return false;  // Xd XZR; Xm SP, which these instructions cannot read
+  out[0] = 0xCAC08000u | n << 16 | m << 5 | d;  // eor xd, xm, xn, ror #32 (xn 31: XZR, as PACGA's)
+  out[1] = 0xD200F000u | d << 5 | d;            // eor xd, xd, #0x5555555555555555
+  out[2] = 0xCA008000u | d << 16 | d << 5 | d;  // eor xd, xd, xd, lsl #32
+  out[3] = 0xCA404C00u | d << 16 | d << 5 | d;  // eor xd, xd, xd, lsr #19
+  out[4] = 0xCA003400u | d << 16 | d << 5 | d;  // eor xd, xd, xd, lsl #13
+  out[5] = 0x92607C00u | d << 5 | d;            // and xd, xd, #0xffffffff00000000
+  return true;
+}
 void note_plain_at_load(uint64_t words) { g_plain_at_load.fetch_add(words, std::memory_order_relaxed); }
 void note_dyld(uint64_t lo, uint64_t hi) {
   g_dyld_lo = lo;
@@ -1051,7 +1070,8 @@ bool emulate(ucontext_t* uc) {
     const unsigned rn = (insn >> 5) & 31;
     const unsigned rm = (insn >> 16) & 31;
     const uint64_t n = rn == 31 ? 0 : m.regs[rn];
-    if (rd != 31) m.regs[rd] = g_plain_pacga ? n << 32 : generic_code(n, rm == 31 ? m.sp : m.regs[rm]);
+    const uint64_t mod = rm == 31 ? m.sp : m.regs[rm];
+    if (rd != 31) m.regs[rd] = g_plain_pacga ? pacga_value(n, mod) : generic_code(n, mod);
     m.pc += 4;
     count_trap(at, insn);
     return true;

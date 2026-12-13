@@ -188,13 +188,15 @@ public final class SettingsActivity extends Activity {
                         MacTouch.setDirect(this, checked);
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
-            for (String[] x : new String[][] {{MacExperiments.SOUND, "sound"}, {MacExperiments.FAST_CODE, "fast"}}) {
-                final String key = x[0];
-                final boolean sound = x[1].equals("sound");
+            final int[][] texts = {
+                    {R.string.settings_mac_sound, R.string.settings_mac_sound_on, R.string.settings_mac_sound_off},
+                    {R.string.settings_mac_fast_code, R.string.settings_mac_fast_code_on, R.string.settings_mac_fast_code_off},
+                    {R.string.settings_mac_fast_cf, R.string.settings_mac_fast_cf_on, R.string.settings_mac_fast_cf_off}};
+            final String[] keys = {MacExperiments.SOUND, MacExperiments.FAST_CODE, MacExperiments.FAST_CF};
+            for (int i = 0; i < keys.length; ++i) {
+                final String key = keys[i];
                 boolean xon = MacExperiments.on(this, key);
-                ui.switchRow(g, getString(sound ? R.string.settings_mac_sound : R.string.settings_mac_fast_code),
-                        getString(sound ? (xon ? R.string.settings_mac_sound_on : R.string.settings_mac_sound_off)
-                                        : (xon ? R.string.settings_mac_fast_code_on : R.string.settings_mac_fast_code_off)),
+                ui.switchRow(g, getString(texts[i][0]), getString(xon ? texts[i][1] : texts[i][2]),
                         xon, (button, checked) -> {
                             MacExperiments.set(this, key, checked);
                             button.post(this::render);

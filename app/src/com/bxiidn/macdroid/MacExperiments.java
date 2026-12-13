@@ -14,6 +14,10 @@ import android.content.Context;
  *   the programs and the libraries and bundles mapped from files made plain as they are loaded,
  *   before they run, instead of being done in software every time. (The earlier way, rewriting
  *   them while they ran, looped the boot; its setting had its own key, so it is off again.)
+ * - fast CoreFoundation: ikernel --plain-pacga, CoreFoundation's object checks (PACGA, the
+ *   most done in software: millions in WindowServer) run as plain instructions, with a hash of
+ *   both of PACGA's inputs in place of the keyed one. (A first version, part of fast code,
+ *   left the modifier out and had a Settings extension spin in libobjc: now on its own.)
  *
  * Read when macOS boots: a change takes effect at the next boot.
  */
@@ -21,6 +25,7 @@ final class MacExperiments {
     private static final String PREFS = "panel";
     static final String SOUND = "mac_sound";
     static final String FAST_CODE = "mac_plain_load";
+    static final String FAST_CF = "mac_plain_pacga";
 
     private MacExperiments() { }
 

@@ -92,6 +92,8 @@ final class Kernel {
             }
             if (MacExperiments.on(c, MacExperiments.FAST_CODE) && !extra.contains("--plain-load"))
                 cmd.add("--plain-load");
+            if (MacExperiments.on(c, MacExperiments.FAST_CF) && !extra.contains("--plain-pacga"))
+                cmd.add("--plain-pacga");
         }
         java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
