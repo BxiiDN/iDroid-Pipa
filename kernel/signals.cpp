@@ -7,6 +7,8 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <elf.h>
 #include <time.h>
 #include <cstdio>
 #include <cstdlib>
@@ -702,12 +704,96 @@ ThreadHost* current_thread() {
 
 namespace {
 void describe_guest_pc(uint64_t pc, char* out, size_t cap);
+
+// ikernel's own function at a host address, from the symbol table of its executable (the
+// package carries it unstripped), for the host frames of a fault or a dump:
+// " (_ZN6idroid4proc11posix_spawnERNS_4trap3CtxEPKm+0x1c4)", or "" where none is found.
+// Read once (mapped, not copied), from the signal handler: system calls only.
+struct HostSymbols {
+  const uint8_t* file = nullptr;
+  size_t size = 0;
+  const Elf64_Sym* syms = nullptr;
+  size_t nsyms = 0;
+  const char* names = nullptr;
+  size_t names_size = 0;
+  uint64_t bias = 0;
+  bool tried = false;
+} g_host_symbols;
+
+void host_symbols_load() {
+  auto& h = g_host_symbols;
+  h.tried = true;
+  const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  struct stat st;
+  void* map = fstat(fd, &st) == 0 ? mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+  close(fd);
+  if (map == MAP_FAILED) return;
+  const auto* base = static_cast<const uint8_t*>(map);
+  const size_t size = static_cast<size_t>(st.st_size);
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
+  if (size < sizeof *eh || memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_shoff + eh->e_shnum * sizeof(Elf64_Shdr) > size ||
+      eh->e_phoff + eh->e_phnum * sizeof(Elf64_Phdr) > size)
+    return;
+  const auto* ph = reinterpret_cast<const Elf64_Phdr*>(base + eh->e_phoff);
+  for (int i = 0; i < eh->e_phnum; ++i)
+    if (ph[i].p_type == PT_PHDR) h.bias = getauxval(AT_PHDR) - ph[i].p_vaddr;
+  const auto* sh = reinterpret_cast<const Elf64_Shdr*>(base + eh->e_shoff);
+  for (int i = 0; i < eh->e_shnum; ++i) {
+    if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= eh->e_shnum) continue;
+    const Elf64_Shdr& str = sh[sh[i].sh_link];
+    if (sh[i].sh_offset + sh[i].sh_size > size || str.sh_offset + str.sh_size > size) return;
+    h.syms = reinterpret_cast<const Elf64_Sym*>(base + sh[i].sh_offset);
+    h.nsyms = sh[i].sh_size / sizeof(Elf64_Sym);
+    h.names = reinterpret_cast<const char*>(base + str.sh_offset);
+    h.names_size = str.sh_size;
+    h.file = base;
+    h.size = size;
+    return;
+  }
+}
+
+void describe_host_pc(uint64_t pc, char* out, size_t cap) {
+  out[0] = 0;
+  auto& h = g_host_symbols;
+  if (!h.tried) host_symbols_load();
+  if (!h.syms) return;
+  const uint64_t at = pc - h.bias;
+  const Elf64_Sym* best = nullptr;
+  for (size_t i = 0; i < h.nsyms; ++i) {
+    const Elf64_Sym& sym = h.syms[i];
+    if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC || sym.st_value > at || sym.st_name >= h.names_size) continue;
+    if (!best || sym.st_value > best->st_value) best = &sym;
+  }
+  if (!best || (best->st_size && at - best->st_value >= best->st_size + 4096)) return;
+  snprintf(out, cap, " (%s+%#llx)", h.names + best->st_name, (unsigned long long)(at - best->st_value));
+}
+
+// The host frames of a context in ikernel's own code, by its frame pointers.
+void log_host_frames(uint64_t pc, uint64_t fp) {
+  char where[256];
+  describe_host_pc(pc, where, sizeof where);
+  logf("  host pc %#llx%s", (unsigned long long)pc, where);
+  for (int i = 0; i < 16 && fp && !(fp & 7); ++i) {
+    uint64_t f[2];
+    iovec local = {f, sizeof f}, remote = {reinterpret_cast<void*>(fp), sizeof f};
+    if (process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) != sizeof f) break;
+    describe_host_pc(f[1], where, sizeof where);
+    logf("  host frame %2d %#llx%s", i, (unsigned long long)f[1], where);
+    if (f[0] <= fp) break;
+    fp = f[0];
+  }
+}
 }  // namespace
 
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
+    // Read as the guest's memory may not be there (a dump in the middle of an exec).
+    uint64_t f[2];
+    iovec local = {f, sizeof f}, remote = {reinterpret_cast<void*>(fp), sizeof f};
+    if (process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) != sizeof f) break;
+    uint64_t next = f[0], ret = f[1];
     char where[160];
     describe_guest_pc(ret & 0x0000007FFFFFFFFFull, where, sizeof where);
     logf("  frame %2d %#llx%s", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull), where);
@@ -1004,6 +1090,8 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          (unsigned long long)m.regs[30], at_lr, call, (unsigned long long)m.regs[0],
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
     log_guest_frames(m.regs[29]);
+    // In a call: where ikernel itself is in it (what a call that does not return waits on).
+    if (g != uc) log_host_frames(uc->uc_mcontext.pc, uc->uc_mcontext.regs[29]);
   }
   errno = saved;
 }
@@ -1095,15 +1183,8 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
          (unsigned long long)uc->uc_mcontext.regs[30],
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
-    // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
-    uint64_t fp = uc->uc_mcontext.regs[29];
-    for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {
-      uint64_t f[2];
-      memcpy(f, reinterpret_cast<void*>(fp), 16);
-      logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
-      if (f[0] <= fp) break;
-      fp = f[0];
-    }
+    // Host frame chain, by ikernel's own symbols (or llvm-addr2line -e build/android/ikernel).
+    log_host_frames(pc, uc->uc_mcontext.regs[29]);
     if (si->si_code <= 0) {
       // Sent by kill(1): dump guest stacks of threads waiting in syscalls and recent kevents.
       for (auto& slot : g_live) {
