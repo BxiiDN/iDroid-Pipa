@@ -629,6 +629,8 @@ void* audio_main(void* arg) {
     if (fds[1].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {  // the newcomer is the client
+        static int told;
+        if (told++ < 4) logf("ikernel: audio link: the app connected%s", format[0] ? "" : " (no format from the driver yet)");
         drop_client();
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -653,8 +655,21 @@ void* audio_main(void* arg) {
         memcpy(format, f, sizeof f);
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
-        out.insert(out.end(), record.data(), record.data() + r);
+      } else {
+        // What came and where it went: said at the first samples and then every 2^k records.
+        static uint64_t records, bytes, sent, lost;
+        ++records;
+        bytes += static_cast<uint64_t>(r);
+        if (client >= 0 && client_has_format && out.size() <= may_lag) {
+          out.insert(out.end(), record.data(), record.data() + r);
+          sent += static_cast<uint64_t>(r);
+        } else {
+          lost += static_cast<uint64_t>(r);
+        }
+        if ((records & (records - 1)) == 0 && records >= 1)
+          logf("ikernel: speaker: %llu writes, %llu bytes from macOS, %llu to the app, %llu with no app to take them",
+               (unsigned long long)records, (unsigned long long)bytes, (unsigned long long)sent,
+               (unsigned long long)lost);
       }
     }
   }

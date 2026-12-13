@@ -81,6 +81,7 @@ final class AudioLink {
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
                 track.play();
+                android.util.Log.i("macDroid", "audio link: playing " + rate + " Hz, " + channels + " channels");
                 byte[] samples = new byte[tenth / 10];  // 10 ms
                 final int target = rate * 8 / 100;      // frames the track should have ahead: 80 ms
                 byte[] cushion = new byte[target * frame];  // that much silence
@@ -119,6 +120,8 @@ final class AudioLink {
                 }
             } catch (IOException | RuntimeException e) {
                 // Not running yet, gone, or no way to play this: try again.
+                if (track != null || !(e instanceof java.net.ConnectException || e instanceof java.net.SocketTimeoutException))
+                    android.util.Log.i("macDroid", "audio link: " + e);
             } finally {
                 synchronized (this) {
                     socket = null;

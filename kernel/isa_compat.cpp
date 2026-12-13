@@ -782,8 +782,29 @@ void note_site(uint64_t pc, uint32_t insn) {
 // The cache image `pc` is in and its offset (" (QuartzCore+0x1234)"), or where it is otherwise.
 void name_site(uint64_t pc, char* out, size_t cap) {
   snprintf(out, cap, " (%s)", vm::in_ro_cache(pc, 4) ? "shared cache" : "outside the cache");
+  if (!vm::in_ro_cache(pc, 4)) {
+    // Outside the cache: the file the host maps there, from /proc/self/maps (log time only).
+    if (FILE* f = fopen("/proc/self/maps", "re")) {
+      char line[512];
+      while (fgets(line, sizeof line, f)) {
+        unsigned long long lo, hi, off;
+        char perms[8];
+        int path_at = 0;
+        if (sscanf(line, "%llx-%llx %7s %llx %*s %*s %n", &lo, &hi, perms, &off, &path_at) < 4) continue;
+        if (pc < lo || pc >= hi) continue;
+        char* path = line + path_at;
+        path[strcspn(path, "\n")] = 0;
+        const char* name = strrchr(path, '/');
+        snprintf(out, cap, " (outside the cache: %s+%#llx)", *path ? (name ? name + 1 : path) : "anonymous",
+                 (unsigned long long)(pc - lo + off));
+        break;
+      }
+      fclose(f);
+    }
+    return;
+  }
   const uint64_t base = loader::g_cache.base;
-  if (!base || !vm::in_ro_cache(pc, 4)) return;
+  if (!base) return;
   uint32_t images[2];
   memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
   if (images[1] > 20000) return;
