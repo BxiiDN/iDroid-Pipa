@@ -188,14 +188,8 @@ public final class SettingsActivity extends Activity {
                         MacTouch.setDirect(this, checked);
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
-            android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean full = panelPrefs.getBoolean(Device.MAC_FULL_PANEL, true);
-            ui.switchRow(g, getString(R.string.settings_mac_full_panel),
-                    getString(full ? R.string.settings_mac_full_panel_on : R.string.settings_mac_full_panel_off), full,
-                    (button, checked) -> {
-                        panelPrefs.edit().putBoolean(Device.MAC_FULL_PANEL, checked).apply();
-                        button.post(this::render);
-                    });
+            final int width = Device.macWidth(this);
+            row(g, getString(R.string.settings_mac_resolution), macResolutionLabel(width), v -> chooseMacResolution(width));
             ui.footer(g, current.words(getString(R.string.display_next_boot)));
         }
         if (false && MainActivity.hasPip(this)) {  // the iPhone's picture in picture
@@ -292,6 +286,33 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    /** "1920 × 1200 (balanced)": a width with the height at this screen's aspect ratio. */
+    private String macResolutionLabel(int width) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
+        int shown = Math.min(width, w);
+        int high = w > 0 ? Math.round(h * ((float) shown / w)) & ~1 : 0;
+        int note = width >= 2880 ? R.string.settings_mac_resolution_sharpest
+                : width >= 2560 ? R.string.settings_mac_resolution_air
+                : width >= 1920 ? R.string.settings_mac_resolution_balanced
+                : R.string.settings_mac_resolution_fastest;
+        return getString(R.string.settings_mac_resolution_value, shown, high, getString(note));
+    }
+
+    private void chooseMacResolution(int current) {
+        String[] labels = new String[Device.MAC_WIDTHS.length];
+        int at = 0;
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = macResolutionLabel(Device.MAC_WIDTHS[i]);
+            if (Device.MAC_WIDTHS[i] == current) at = i;
+        }
+        ui.choose(getString(R.string.settings_mac_resolution), labels, at, which -> {
+            Device.setMacWidth(this, Device.MAC_WIDTHS[which]);
+            render();
+        });
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {

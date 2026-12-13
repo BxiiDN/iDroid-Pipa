@@ -8,12 +8,16 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <sys/mman.h>
+
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 
+#include "loader.h"
 #include "log.h"
 #include "vm.h"
 
@@ -575,6 +579,141 @@ bool fcma(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// ---- sites rewritten after their first trap ------------------------------------------------
+// Each emulated instruction is a SIGILL, some microseconds; the M1's acquire and release loads
+// and stores at an offset (LDAPUR, STLUR: RCpc2) are compiled into atomics all over macOS, and
+// on a core without them (the Cortex-A77 of a Snapdragon 870) the shared cache's hot ones trap
+// thousands of times a second. After the first trap a site in the shared cache branches
+// instead to three instructions of its own in a page near it, which do it with the core's own:
+//   LDAPUR -> LDUR, DMB ISHLD, B back   (a load, then nothing later passes it: acquire)
+//   STLUR  -> DMB ISH, STUR, B back     (nothing earlier passes the store: release)
+// and a read of the physical counter (which Android does not let EL0 read) becomes a read of
+// the virtual one in place, which counts the same ticks (as emulate() answers). corecrypto,
+// which hashes its own code, is left alone. Every page here belongs to this process image:
+// exec starts again (reset()).
+constexpr uint32_t kDmbIshld = 0xD50339BFu, kDmbIsh = 0xD5033BBFu;
+constexpr int kMaxTramps = 64;
+struct Tramp { uint64_t base, used; };
+Tramp g_tramps[kMaxTramps];
+int g_ntramps;
+bool g_patch_off;  // a page could not be made: trap as before
+std::atomic_flag g_patch_lock = ATOMIC_FLAG_INIT;
+uint64_t g_keep_lo, g_keep_hi;  // corecrypto's __TEXT
+bool g_keep_read;
+std::atomic<uint64_t> g_traps{0}, g_patched{0};
+
+bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
+  const int64_t rel = static_cast<int64_t>(to - from) >> 2;
+  if ((to - from) & 3 || rel < -(1LL << 25) || rel >= (1LL << 25)) return false;
+  *out = 0x14000000u | (static_cast<uint32_t>(rel) & 0x03FFFFFFu);
+  return true;
+}
+
+void read_keep() {
+  g_keep_read = true;
+  const uint64_t base = loader::g_cache.base;
+  if (!base) return;
+  uint32_t images[2];
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + i * sizeof info), sizeof info);
+    if (strcmp(reinterpret_cast<const char*>(base + info.path_offset), "/usr/lib/system/libcorecrypto.dylib")) continue;
+    uint32_t mh[8];
+    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    if (mh[0] != 0xFEEDFACFu || mh[5] > (1u << 20)) return;
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd, len;
+      memcpy(&cmd, cmds + at, 4);
+      memcpy(&len, cmds + at + 4, 4);
+      if (len < 8 || len > mh[5] - at) break;
+      if (cmd == 0x19 && len >= 72 && !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16)) {
+        uint64_t vmsize;
+        memcpy(&vmsize, cmds + at + 32, 8);
+        g_keep_lo = info.address;
+        g_keep_hi = info.address + vmsize;
+        return;
+      }
+      at += len;
+    }
+    return;
+  }
+}
+
+// Room for one site's 3 instructions within a B's reach of `site`, or 0.
+uint64_t slot_near(uint64_t site) {
+  constexpr uint64_t kReach = 0x07000000ull;  // 112 MiB, inside the B's 128
+  for (int i = 0; i < g_ntramps; ++i) {
+    Tramp& t = g_tramps[i];
+    const uint64_t at = t.base + t.used;
+    if (t.used + 12 <= vm::kPage && (at > site ? at - site : site - at) < kReach) {
+      t.used += 12;
+      return at;
+    }
+  }
+  if (g_ntramps == kMaxTramps) return 0;
+  const uint64_t page = loader::trampoline_near(site, site + 4, vm::kPage);
+  if (!page) return 0;
+  void* mem = mmap(reinterpret_cast<void*>(page), vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (mem == MAP_FAILED) {
+    g_patch_off = true;  // no executable page that can be written: no rewriting in this process
+    return 0;
+  }
+  vm::mark(page, vm::kPage, true);
+  g_tramps[g_ntramps++] = {page, 12};
+  return page;
+}
+
+void patch_site(uint64_t site, uint32_t insn) {
+  if (g_patch_off || site < vm::kSharedRegionBase || site >= vm::kNestingStart) return;
+  while (g_patch_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  do {
+    if (!g_keep_read) read_keep();
+    if (site >= g_keep_lo && site < g_keep_hi) break;
+    uint32_t now;
+    memcpy(&now, reinterpret_cast<const void*>(site), 4);
+    if (now != insn) break;  // another thread was first
+    const uint32_t op = insn & 0xffffffe0u;
+    if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0 -> mrs xN, CNTVCT_EL0
+      const uint32_t v = 0xd53be040u | (insn & 31u);
+      if (vm::write_code(site, &v, 4)) g_patched.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
+    if ((insn & 0x3f200c00u) != 0x19000000u) break;
+    const unsigned size = insn >> 30, opc = (insn >> 22) & 3;
+    if ((size == 3 && opc >= 2) || (size == 2 && opc == 3)) break;
+    const uint32_t plain = (insn & ~0x3f000000u) | 0x38000000u;  // LDUR/STUR, same fields
+    const uint64_t slot = slot_near(site);
+    if (!slot) break;
+    uint32_t w[3], b_site;
+    if (opc == 0) {
+      w[0] = kDmbIsh;
+      w[1] = plain;
+    } else {
+      w[0] = plain;
+      w[1] = kDmbIshld;
+    }
+    if (!encode_b(slot + 8, site + 4, &w[2]) || !encode_b(site, slot, &b_site)) break;
+    memcpy(reinterpret_cast<void*>(slot), w, sizeof w);
+    __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + sizeof w));
+    if (vm::write_code(site, &b_site, 4)) g_patched.fetch_add(1, std::memory_order_relaxed);
+  } while (false);
+  g_patch_lock.clear(std::memory_order_release);
+}
+
+// Now and then: how many instructions this process did in software, and how many sites
+// were rewritten. Lines at 2^14, 2^16, ... traps.
+void count_trap() {
+  const uint64_t n = g_traps.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n >= (1u << 14) && (n & (n - 1)) == 0 && __builtin_ctzll(n) % 2 == 0)
+    logf("ikernel: %llu instructions done in software so far, %llu sites rewritten to the core's own",
+         (unsigned long long)n, (unsigned long long)g_patched.load(std::memory_order_relaxed));
+}
+
 bool m1_baseline(mcontext_t& m, uint32_t insn) {
   if (g_ilrcpc && (insn & 0x3f200c00u) == 0x19000000u) return rcpc2(m, insn);
   if ((g_flagm || g_flagm2) && flags(m, insn)) return true;
@@ -586,6 +725,19 @@ bool m1_baseline(mcontext_t& m, uint32_t insn) {
   return false;
 }
 }  // namespace
+
+void reset() {
+  // A new program: the cache is mapped again, without these pages or the sites rewritten.
+  g_ntramps = 0;
+  g_patch_off = false;
+  g_keep_read = false;
+  g_keep_lo = g_keep_hi = 0;
+  g_traps.store(0, std::memory_order_relaxed);
+  g_patched.store(0, std::memory_order_relaxed);
+  g_patch_lock.clear(std::memory_order_release);
+}
+
+void reset_after_fork() { g_patch_lock.clear(std::memory_order_release); }
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
@@ -638,10 +790,20 @@ bool emulate(ucontext_t* uc) {
       op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
     const unsigned rt = insn & 31;
     if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
+    const uint64_t site = m.pc;
     m.pc += 4;
+    count_trap();
+    if (op == 0xd53be020u) patch_site(site, insn);
     return true;
   }
-  if (m1_baseline(m, insn)) return true;
+  {
+    const uint64_t site = m.pc;
+    if (m1_baseline(m, insn)) {
+      count_trap();
+      if (g_ilrcpc && (insn & 0x3f200c00u) == 0x19000000u) patch_site(site, insn);
+      return true;
+    }
+  }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);

@@ -546,6 +546,8 @@ void patch_shared_cache_fast_svc() {
 
 }  // namespace
 
+uint64_t trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) { return alloc_trampoline_near(lo, hi, len); }
+
 namespace {
 struct KnownFile { uint64_t dev, ino; char path[512]; };
 KnownFile g_known[16];

@@ -6,18 +6,19 @@ import android.content.Context;
 
 /**
  * Whether ikernel logs what it does not implement (--log missing: unanswered traps, sysctls,
- * MIG routines, IOKit calls) to ikernel.log, which Share logs carries. On by default while
- * macOS is being brought up on the Xiaomi Pad 6: a boot that stops without a fault says no
- * more than that otherwise. Read when the system boots.
+ * MIG routines, IOKit calls) to ikernel.log, which Share logs carries. Off by default: on the
+ * desktop it writes a line for nearly every IOKit call (tens of thousands a minute), which costs
+ * the processes that make them. Turn it on to see where a boot stops. Read when the system boots.
+ * (A new key: the earlier one was on by default.)
  */
 final class DetailedLog {
     private static final String PREFS = "panel";
-    private static final String KEY = "detailed_log";
+    private static final String KEY = "detailed_log_v2";
 
     private DetailedLog() { }
 
     static boolean on(Context c) {
-        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY, true);
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false);
     }
 
     static void set(Context c, boolean on) {

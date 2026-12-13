@@ -7,6 +7,10 @@
 namespace idroid::isa_compat {
 
 void init();
+// A new program (exec): the sites rewritten and their pages were the last one's.
+void reset();
+// The child of a fork: a lock another thread held is not held here.
+void reset_after_fork();
 bool emulate(ucontext_t* uc);
 
 }  // namespace idroid::isa_compat

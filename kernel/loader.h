@@ -36,6 +36,10 @@ void map_shared_cache(const char* guest_dir);
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
 
+// A free guest range of `len` bytes in the shared region within reach of a B (±120 MiB) of
+// every address in [lo, hi), or 0.
+uint64_t trampoline_near(uint64_t lo, uint64_t hi, uint64_t len);
+
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid

@@ -9,6 +9,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
+#include "isa_compat.h"
 #include "torch.h"
 
 #include <fcntl.h>
@@ -324,6 +325,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
+  isa_compat::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -840,6 +842,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
+  isa_compat::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
@@ -982,6 +985,7 @@ trap::Sys fork() {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  isa_compat::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
@@ -1012,6 +1016,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  isa_compat::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
