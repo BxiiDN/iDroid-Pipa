@@ -60,6 +60,15 @@ final class Ui {
      * Keeps a page's single column to a comfortable width on a large screen: a list stretched
      * over a tablet reads worse than one with margins. Below that width nothing changes.
      */
+    /**
+     * The side margin that puts a page's column in the middle of a wide screen (as column()
+     * does with its body): the room beside a 600 dp column, or `min` where there is less.
+     */
+    int sideMargin(int min) {
+        int width = dp(a.getResources().getConfiguration().screenWidthDp);
+        return Math.max(min, (width - dp(600)) / 2);
+    }
+
     void column(LinearLayout body) {
         if (a.getResources().getConfiguration().screenWidthDp <= 600) return;
         android.widget.FrameLayout.LayoutParams p = new android.widget.FrameLayout.LayoutParams(dp(600),

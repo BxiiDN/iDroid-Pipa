@@ -74,7 +74,7 @@ public final class SetupActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(ui.bg);
-        int pad = dp(24);
+        int pad = ui.sideMargin(dp(24));  // the steps' words, body and buttons in one column
         root.setPadding(pad, dp(32), pad, dp(16));
 
         stepLabel = text(root, "", 13, GREY);

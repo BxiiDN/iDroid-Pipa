@@ -19,10 +19,13 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- The guide and the settings follow how the tablet is held, full screen (a portrait lock
+         made HyperOS show them letterboxed on the Xiaomi Pad 6 held landscape). -->
     <application
         android:label="macDroid"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:resizeableActivity="true"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Panel">
@@ -48,12 +51,12 @@
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="com.bxiidn.macdroid.settings"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:theme="@style/Theme.Idroid"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

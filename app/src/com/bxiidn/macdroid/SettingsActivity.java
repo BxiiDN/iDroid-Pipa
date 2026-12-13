@@ -78,7 +78,8 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(8), dp(12), dp(16), dp(4));
+        int side = ui.sideMargin(dp(8));  // the title over the column, on a wide screen
+        bar.setPadding(side, dp(12), dp(16), dp(4));
         back = new TextView(this);
         back.setText("‹");
         back.setTextSize(34);
