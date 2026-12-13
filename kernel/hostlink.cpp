@@ -658,6 +658,13 @@ void* audio_main(void* arg) {
       } else {
         // What came and where it went: said at the first samples and then every 2^k records.
         static uint64_t records, bytes, sent, lost;
+        static int peak;  // the loudest 16-bit sample since the last line (0: silence)
+        for (ssize_t i = 0; i + 1 < r; i += 2) {
+          int16_t v;
+          memcpy(&v, record.data() + i, 2);
+          const int a = v < 0 ? -v : v;
+          if (a > peak) peak = a;
+        }
         ++records;
         bytes += static_cast<uint64_t>(r);
         if (client >= 0 && client_has_format && out.size() <= may_lag) {
@@ -667,9 +674,13 @@ void* audio_main(void* arg) {
           lost += static_cast<uint64_t>(r);
         }
         if ((records & (records - 1)) == 0 && records >= 1)
-          logf("ikernel: speaker: %llu writes, %llu bytes from macOS, %llu to the app, %llu with no app to take them",
+        {
+          logf("ikernel: speaker: %llu writes, %llu bytes from macOS, %llu to the app, %llu with no app to take them; "
+               "loudest sample %d of 32767",
                (unsigned long long)records, (unsigned long long)bytes, (unsigned long long)sent,
-               (unsigned long long)lost);
+               (unsigned long long)lost, peak);
+          peak = 0;
+        }
       }
     }
   }

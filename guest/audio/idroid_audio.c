@@ -489,7 +489,13 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
   const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, 16};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
+#if TARGET_OS_OSX
+  // macOS keeps its own volume (the mix comes scaled): the tablet's media volume stays the
+  // user's, never set from a preference that on macOS is not the speaker's.
+  gVolumeDev = -1;
+#else
   gVolumeDev = open("/dev/idroid-volume", O_RDWR | O_CLOEXEC);
+#endif
   if (gVolumeDev >= 0) {
     int one = 1;
     setsockopt(gVolumeDev, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);  // a host that went: EPIPE
