@@ -32,6 +32,9 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            // The speaker's driver built for macOS (scripts/build-audio.sh), where macOS's audio
+            // server looks for third-party drivers.
+            copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             daemonJobs(c, root);
             timeZone(root);
             registry(c, root);

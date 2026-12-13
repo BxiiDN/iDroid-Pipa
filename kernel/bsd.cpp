@@ -183,6 +183,14 @@ Sys open_camera(int flags, uint8_t stream) {
   return host(fd);
 }
 
+// The process that hosts the speaker's driver (guest/audio): iOS's audio server, or on macOS
+// coreaudiod or the helper it runs drivers that are not Apple's in.
+bool audio_server(const char* exe) {
+  if (!strcmp(exe, "/usr/libexec/audiomxd") || !strcmp(exe, "/usr/sbin/coreaudiod")) return true;
+  return strstr(exe, "/com.apple.audio.DriverHelper.xpc/") || strstr(exe, "Core-Audio-Driver-Service") ||
+         strstr(exe, "/com.apple.audio.Core-Audio-Driver-Service");
+}
+
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
 // play it on. The app listens while it is on the screen, and the driver opens this each time
 // iOS starts the actuator: with no app there the haptics go nowhere. Each write is one IO
@@ -278,7 +286,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.
-    if (strcmp(g_exe_path, "/usr/libexec/audiomxd")) return Sys::fail(d::EPERM_);
+    if (!audio_server(g_exe_path)) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));

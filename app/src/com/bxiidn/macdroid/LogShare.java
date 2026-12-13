@@ -108,15 +108,17 @@ final class LogShare {
             String cmd = proc(new File(p, "cmdline")).replace('\0', ' ').trim();
             if (cmd.isEmpty()) continue;
             s.append(pid).append(pid == me ? " (this app) " : " ").append(cmd).append('\n');
-            s.append("  state ").append(field(proc(new File(p, "stat")), 2))
+            String pstat = proc(new File(p, "stat"));
+            s.append("  state ").append(field(pstat, 2)).append(" cpu ").append(cpu(pstat))
                     .append(" wchan ").append(proc(new File(p, "wchan"))).append('\n');
             File[] tasks = new File(p, "task").listFiles();
             if (tasks != null) {
                 Arrays.sort(tasks, (a, b) -> Long.compare(number(a.getName()), number(b.getName())));
                 for (File t : tasks) {
                     threads++;
+                    String tstat = proc(new File(t, "stat"));
                     s.append("    ").append(t.getName()).append(' ').append(proc(new File(t, "comm")).trim())
-                            .append(" state ").append(field(proc(new File(t, "stat")), 2))
+                            .append(" state ").append(field(tstat, 2)).append(" cpu ").append(cpu(tstat))
                             .append(" wchan ").append(proc(new File(t, "wchan")).trim())
                             .append(" syscall ").append(proc(new File(t, "syscall")).trim()).append('\n');
                 }
@@ -157,6 +159,15 @@ final class LogShare {
     }
 
     /** Field `i` (from 0) of a /proc stat line, counted after the command's parentheses. */
+    /** The CPU time a process or thread has used, user and system, in clock ticks (1/100 s). */
+    private static String cpu(String stat) {
+        try {
+            return Long.toString(Long.parseLong(field(stat, 13)) + Long.parseLong(field(stat, 14)));
+        } catch (NumberFormatException e) {
+            return "?";
+        }
+    }
+
     private static String field(String stat, int i) {
         int close = stat.lastIndexOf(')');
         if (close < 0) return "?";

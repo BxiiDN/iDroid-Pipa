@@ -1526,13 +1526,17 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 
-	dockApps := [][2]string{
+	dockApps := [][2]string{}
+	if app := macAppsApp(root); app != "" {
+		dockApps = append(dockApps, [2]string{"Apps", "file://" + strings.ReplaceAll(app, " ", "%20")})
+	}
+	dockApps = append(dockApps, [][2]string{
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
 		{"Activity Monitor", "file:///System/Applications/Utilities/Activity%20Monitor.app"},
 		{"System Settings", "file:///System/Applications/System%20Settings.app"},
-	}
+	}...)
 	tiles := make([]any, 0, len(dockApps))
 	for i, a := range dockApps {
 		tiles = append(tiles, map[string]any{
@@ -1700,4 +1704,72 @@ func repairMacOSData(root string) error {
 		}
 	}
 	return nil
+}
+
+// macAppsApp is the guest path of macOS's app launcher ("Apps", Launchpad's successor), or "".
+func macAppsApp(root string) string {
+	for _, p := range []string{"/System/Applications/Apps.app", "/Applications/Apps.app"} {
+		if st, err := os.Stat(filepath.Join(root, p)); err == nil && st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// ensureMacDockApps puts the Apps launcher in darwin's Dock, first after the Finder, once:
+// a Dock seeded before it was there gets it at the next boot, and one the user took it out of
+// keeps it out (a marker beside the preferences says it was put in).
+func ensureMacDockApps(root string) error {
+	prefs := filepath.Join(root, "Users/darwin/Library/Preferences")
+	marker := filepath.Join(prefs, ".macdroid-dock-apps")
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
+	app := macAppsApp(root)
+	if app == "" {
+		return nil
+	}
+	path := filepath.Join(prefs, "com.apple.dock.plist")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil // no Dock yet: prepareMacOSData seeds one with Apps in it
+	}
+	var dock map[string]any
+	if _, err := plist.Unmarshal(raw, &dock); err != nil || dock == nil {
+		return nil // not ours to repair
+	}
+	apps, _ := dock["persistent-apps"].([]any)
+	for _, t := range apps {
+		tile, _ := t.(map[string]any)
+		data, _ := tile["tile-data"].(map[string]any)
+		file, _ := data["file-data"].(map[string]any)
+		if u, _ := file["_CFURLString"].(string); strings.Contains(u, "/Apps.app") {
+			return os.WriteFile(marker, nil, 0o644)
+		}
+	}
+	tile := map[string]any{
+		"GUID":      999,
+		"tile-type": "file-tile",
+		"tile-data": map[string]any{
+			"file-label": "Apps",
+			"file-type":  41,
+			"file-data":  map[string]any{"_CFURLString": "file://" + strings.ReplaceAll(app, " ", "%20"), "_CFURLStringType": 15},
+		},
+	}
+	dock["persistent-apps"] = append([]any{tile}, apps...)
+	if mc, ok := dock["mod-count"].(uint64); ok {
+		dock["mod-count"] = mc + 1
+	}
+	b, err := plist.Marshal(dock, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	st, _ := os.Stat(path)
+	if err := writeFileAtomic(path, b); err != nil {
+		return err
+	}
+	if st != nil {
+		_ = os.Chmod(path, st.Mode().Perm())
+	}
+	return os.WriteFile(marker, nil, 0o644)
 }

@@ -645,6 +645,9 @@ func jobCmd(args []string) error {
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDockApps(*root); err != nil {
+			return err
+		}
 		return refreshMacLoginHint(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware

@@ -403,9 +403,10 @@ void on_exit(int status) {
 // itself when memory runs out, lowest priority first; ikernel has no memorystatus daemon,
 // and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
-// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
-// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// MemAvailable and under pressure kills restartable guest processes (shed_under_pressure says
+// which, at what level): duplicate XPC service instances first, then XPC services, on-demand
+// extensions (.appex, which launchd starts again when asked), and below 6% the wallpaper's
+// extension and non-core system daemons. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
@@ -472,6 +473,16 @@ void shed_under_pressure() {
   if (pct >= 12) return;
   const bool severe = pct < 6;
 
+  // What is shed, at which level (MemAvailable in % of MemTotal; on an 8 GB tablet with macOS
+  // up, Android keeps it near 11-12% for long stretches, so 12% is no emergency there):
+  //   tier 0, below 12%: a second (third, ...) instance of the same XPC service, the older
+  //           first. A per-client XPC service whose client has gone stays parked (on the
+  //           tablet: twenty SetStoreUpdateService processes, a gigabyte between them).
+  //   tier 1, below 9%:  any other XPC service (launchd starts it again when asked).
+  //   tier 2, below 8%:  on-demand extensions (.appex), but not the wallpaper's: shed at 12%
+  //           as before, System Settings' panes (Wi-Fi, Bluetooth, Sound...) were gone a second
+  //           after they opened, and the desktop turned grey.
+  //   tier 3, below 6%:  the wallpaper's extension, and non-core system daemons.
   struct Victim {
     int32_t pid;
     int32_t host;
@@ -486,14 +497,30 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos)
-        tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !protected_daemon(p.path) &&
-               gp.find(".app/") == std::string_view::npos &&
-               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
-      else
+      // XPC services the desktop shows or plays through are not shed: the audio server's
+      // driver host (the speaker), video decoding (the wallpaper's film), the wallpaper's own.
+      const bool keep_xpc = gp.find("audio") != std::string_view::npos || gp.find("Audio") != std::string_view::npos ||
+                            gp.find("VTDecoder") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos;
+      if (gp.find(".xpc/") != std::string_view::npos && !keep_xpc && !protected_daemon(p.path)) {
+        // Another, newer instance of the same service: this one is a duplicate.
+        bool newer = false;
+        for (auto& q : g->procs)
+          if (&q != &p && q.used && !q.exited && q.host_pid > 0 && q.pid > p.pid && !strcmp(q.path, p.path)) {
+            newer = true;
+            break;
+          }
+        tier = newer ? 0 : 1;
+      } else if (gp.find(".appex/") != std::string_view::npos) {
+        tier = gp.find("Wallpaper") != std::string_view::npos ? 3 : 2;  // the desktop's picture last
+      } else if (severe && !protected_daemon(p.path) &&
+                 gp.find(".app/") == std::string_view::npos &&
+                 (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
+        tier = 3;  // a non-core system daemon binary, never an app or protected daemon
+      } else {
         continue;
+      }
+      static constexpr long kBelow[] = {12, 9, 8, 6};
+      if (pct >= kBelow[tier]) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
@@ -503,8 +530,9 @@ void shed_under_pressure() {
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-  // and entries are recorded only after a successful kill.
+  // not relief (a duplicate XPC instance counts by its pid: each is shed once). Capacity 512
+  // (> 20 s * 16 severe kills/s = 320), only expired slots reused, and entries are recorded
+  // only after a successful kill.
   constexpr int kCooldownCap = 512;
   constexpr int64_t kCooldownNs = 20000000000LL;
   static struct {
@@ -513,7 +541,7 @@ void shed_under_pressure() {
   } shed[kCooldownCap];
   const int budget = severe ? 16 : 8;
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+  for (int tier = 0; tier <= 3 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
@@ -521,6 +549,7 @@ void shed_under_pressure() {
         vh ^= static_cast<uint8_t>(*s);
         vh *= 1099511628211ull;
       }
+      if (tier == 0) vh = (vh ^ static_cast<uint32_t>(victims[i].pid)) * 1099511628211ull;
       if (vh == 0) vh = 1;
       bool recent = false;
       int free_slot = -1;
