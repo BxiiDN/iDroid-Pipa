@@ -605,6 +605,8 @@ uint64_t g_keep_lo, g_keep_hi;  // corecrypto's __TEXT
 bool g_keep_read;
 std::atomic<uint64_t> g_traps{0}, g_patched{0};
 bool g_rewrite_pauth;  // --rewrite-pauth
+uint64_t g_dyld_lo, g_dyld_hi;  // where this program's dyld is, for the log
+std::atomic<uint64_t> g_plain_at_load{0};  // words the loader made plain (--plain-load)
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
   const int64_t rel = static_cast<int64_t>(to - from) >> 2;
@@ -763,8 +765,14 @@ constexpr int kHotSites = 256;
 struct HotSite { std::atomic<uint64_t> pc; std::atomic<uint32_t> insn; std::atomic<uint64_t> hits; };
 HotSite g_hot[kHotSites];
 
+// A site that finds its 8 slots taken replaces the one of them counted least, and starts from
+// that count plus one (the space-saving count): a site that traps often gets in however late
+// it comes, where before the table filled with what ran first (dyld, at every start) and kept
+// out the rest.
 void note_site(uint64_t pc, uint32_t insn) {
   uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ull;
+  HotSite* least = nullptr;
+  uint64_t least_hits = ~0ull;
   for (int probe = 0; probe < 8; ++probe) {
     HotSite& e = g_hot[(h >> 56 ^ h) % kHotSites];
     uint64_t cur = e.pc.load(std::memory_order_relaxed);
@@ -777,8 +785,17 @@ void note_site(uint64_t pc, uint32_t insn) {
       e.hits.store(1, std::memory_order_relaxed);
       return;
     }
+    const uint64_t hits = e.hits.load(std::memory_order_relaxed);
+    if (hits < least_hits) {
+      least_hits = hits;
+      least = &e;
+    }
     h += 0x632BE59BD9B4E019ull;
   }
+  if (!least) return;
+  least->pc.store(pc, std::memory_order_relaxed);
+  least->insn.store(insn, std::memory_order_relaxed);
+  least->hits.store(least_hits + 1, std::memory_order_relaxed);
 }
 
 // Reads guest memory without faulting here (process_vm_readv): false where nothing is mapped.
@@ -827,6 +844,10 @@ void image_of(uint64_t pc, char* out, size_t cap) {
 // The cache image `pc` is in and its offset (" (QuartzCore+0x1234)"), or where it is otherwise.
 void name_site(uint64_t pc, char* out, size_t cap) {
   snprintf(out, cap, " (%s)", vm::in_ro_cache(pc, 4) ? "shared cache" : "outside the cache");
+  if (pc >= g_dyld_lo && pc < g_dyld_hi) {
+    snprintf(out, cap, " (dyld+%#llx)", (unsigned long long)(pc - g_dyld_lo));
+    return;
+  }
   if (!vm::in_ro_cache(pc, 4)) {
     // Outside the cache: the file the host maps there, from /proc/self/maps (log time only).
     if (FILE* f = fopen("/proc/self/maps", "re")) {
@@ -876,8 +897,11 @@ void count_trap(uint64_t pc, uint32_t insn) {
   note_site(pc, insn);
   const uint64_t n = g_traps.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n >= (1u << 14) && (n & (n - 1)) == 0 && __builtin_ctzll(n) % 2 == 0) {
-    logf("ikernel: %llu instructions done in software so far, %llu sites rewritten to the core's own",
-         (unsigned long long)n, (unsigned long long)g_patched.load(std::memory_order_relaxed));
+    const char* exe = strrchr(g_exe_path, '/');
+    logf("ikernel: %llu instructions done in software so far, %llu sites rewritten to the core's own, "
+         "%llu words made plain at load (%s)",
+         (unsigned long long)n, (unsigned long long)g_patched.load(std::memory_order_relaxed),
+         (unsigned long long)g_plain_at_load.load(std::memory_order_relaxed), exe ? exe + 1 : g_exe_path);
     if (__builtin_ctzll(n) < 18) return;  // the busiest sites from 2^18 on
     for (int k = 0; k < 6; ++k) {
       int top = -1;
@@ -920,6 +944,8 @@ void reset() {
   g_keep_lo = g_keep_hi = 0;
   g_traps.store(0, std::memory_order_relaxed);
   g_patched.store(0, std::memory_order_relaxed);
+  g_plain_at_load.store(0, std::memory_order_relaxed);
+  g_dyld_lo = g_dyld_hi = 0;
   for (HotSite& e : g_hot) {
     e.pc.store(0, std::memory_order_relaxed);
     e.hits.store(0, std::memory_order_relaxed);
@@ -928,6 +954,12 @@ void reset() {
 }
 
 void set_rewrite_pauth(bool on) { g_rewrite_pauth = on; }
+uint32_t plain_word(uint32_t w) { return plain_pauth(w); }
+void note_plain_at_load(uint64_t words) { g_plain_at_load.fetch_add(words, std::memory_order_relaxed); }
+void note_dyld(uint64_t lo, uint64_t hi) {
+  g_dyld_lo = lo;
+  g_dyld_hi = hi;
+}
 
 void reset_after_fork() { g_patch_lock.clear(std::memory_order_release); }
 

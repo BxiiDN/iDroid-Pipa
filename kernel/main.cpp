@@ -145,6 +145,7 @@ int main(int argc, char** argv) {
       else if (!strcmp(mode, "trackpad")) iokit::g_touch_direct = false;
     }
     else if (!strcmp(argv[i], "--rewrite-pauth")) isa_compat::set_rewrite_pauth(true);
+    else if (!strcmp(argv[i], "--plain-load")) loader::set_plain_load(true);
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation

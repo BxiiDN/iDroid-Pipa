@@ -166,7 +166,7 @@
     <string name="settings_mac_sound_on">macOS 通过平板扬声器播放</string>
     <string name="settings_mac_sound_off">关：macOS 没有声音设备</string>
     <string name="settings_mac_fast_code">更快的 M1 代码（实验性）</string>
-    <string name="settings_mac_fast_code_on">平板缺少的 M1 指令改写一次，不再每次模拟</string>
+    <string name="settings_mac_fast_code_on">平板缺少的 M1 指令在程序加载时改写，不再每次模拟</string>
     <string name="settings_mac_fast_code_off">关：每次模拟（稳定方式）</string>
     <string name="settings_mac_touch">直接触控（实验性）</string>
     <string name="settings_mac_touch_on">指针移到触摸位置：轻触点按，移动拖拽，双指滚动，双指轻触为右键</string>

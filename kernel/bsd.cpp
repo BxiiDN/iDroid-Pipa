@@ -378,6 +378,7 @@ Sys do_mmap(const uint64_t* a) {
     if (fstat(fd, &st) == 0 && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
       loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
+      loader::rewrite_pauth_image(addr, (in_file < len ? in_file : len) & ~3ull);
     }
     mprotect(r, len, prot);
   }

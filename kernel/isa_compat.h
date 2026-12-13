@@ -4,12 +4,21 @@
 
 #include <sys/ucontext.h>
 
+#include <cstdint>
+
 namespace idroid::isa_compat {
 
 void init();
 // --rewrite-pauth: rewrite a trapping pointer-authentication instruction outside the shared
 // cache to its plain form after its first trap (experimental, off by default).
 void set_rewrite_pauth(bool on);
+// The plain form of a pointer-authentication instruction (what the software here does for
+// it, as one instruction), or 0: for the loader's --plain-load.
+uint32_t plain_word(uint32_t w);
+// The loader made `words` instructions plain in this program (for the log).
+void note_plain_at_load(uint64_t words);
+// Where the program's dyld is (for the log's busiest sites).
+void note_dyld(uint64_t lo, uint64_t hi);
 // A new program (exec): the sites rewritten and their pages were the last one's.
 void reset();
 // The child of a fork: a lock another thread held is not held here.

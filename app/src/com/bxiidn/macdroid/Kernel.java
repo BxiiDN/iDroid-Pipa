@@ -90,8 +90,8 @@ final class Kernel {
                 cmd.add("--touch-mode");
                 cmd.add(MacTouch.direct(c) ? "direct" : "trackpad");
             }
-            if (MacExperiments.on(c, MacExperiments.FAST_CODE) && !extra.contains("--rewrite-pauth"))
-                cmd.add("--rewrite-pauth");
+            if (MacExperiments.on(c, MacExperiments.FAST_CODE) && !extra.contains("--plain-load"))
+                cmd.add("--plain-load");
         }
         java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);

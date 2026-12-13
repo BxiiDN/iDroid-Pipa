@@ -20,6 +20,7 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
+#include "isa_compat.h"
 #include "log.h"
 #include "macho.h"
 #include "path.h"
@@ -708,6 +709,74 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+bool g_plain_load;  // --plain-load
+void set_plain_load(bool on) { g_plain_load = on; }
+
+// --plain-load (Settings: Faster M1 code, off by default): an image's pointer-authentication
+// instructions (RETAB, BLRAA, AUTDB, XPACD, LDRAA...) to the plain ones the software in
+// isa_compat does them as, where it is mapped from its file and before any of it runs: the
+// same rewrite fwprep makes in the shared cache, for dyld, the programs and the bundles and
+// libraries dyld maps from files (the Metal bundle). Each was a trap: dyld's alone some
+// hundreds of thousands at every program's start. Only instruction sections, from the image's
+// own load commands; nothing in the shared cache, and never corecrypto, whose self-test hashes
+// its code. Unlike --rewrite-pauth nothing is written while the code runs.
+void rewrite_pauth_image(uint64_t addr, uint64_t len) {
+  if (!g_plain_load || len < 32) return;
+  uint32_t mh[8];
+  memcpy(mh, reinterpret_cast<const void*>(addr), sizeof mh);
+  if (mh[0] != 0xFEEDFACFu || mh[1] != 0x0100000Cu /* CPU_TYPE_ARM64 */) return;
+  const uint32_t ncmds = mh[4], sizeofcmds = mh[5];
+  if (sizeofcmds > len - 32) return;
+  const uint8_t* cmds = reinterpret_cast<const uint8_t*>(addr + 32);
+  // The slide: the segment the header is in (file offset 0) has its vmaddr at addr.
+  uint64_t slide = 0;
+  bool header_seg = false;
+  for (uint32_t k = 0, off = 0; k < ncmds; ++k) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) return;
+    const uint8_t* c = cmds + off;
+    if (cmd == 0x19 /* LC_SEGMENT_64 */ && size >= 72 && rd<uint64_t>(c + 40) == 0 && rd<uint64_t>(c + 48)) {
+      slide = addr - rd<uint64_t>(c + 24);
+      header_seg = true;
+    }
+    if (cmd == 0xD /* LC_ID_DYLIB */ && size > 24) {
+      const uint32_t name = rd<uint32_t>(c + 8);
+      static const char kKeep[] = "/usr/lib/system/libcorecrypto.dylib";
+      if (name < size && size - name >= sizeof kKeep && !memcmp(c + name, kKeep, sizeof kKeep)) return;
+    }
+    off += size;
+  }
+  if (!header_seg) return;
+  uint64_t words = 0;
+  for (uint32_t k = 0, off = 0; k < ncmds; ++k) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) break;
+    const uint8_t* c = cmds + off;
+    if (cmd == 0x19 && size >= 72) {
+      const uint32_t nsects = rd<uint32_t>(c + 64);
+      for (uint32_t i = 0; i < nsects && 72 + (i + 1) * 80ull <= size; ++i) {
+        const uint8_t* sect = c + 72 + i * 80;
+        const uint64_t at = rd<uint64_t>(sect + 32) + slide, bytes = rd<uint64_t>(sect + 40);
+        const uint32_t flags = rd<uint32_t>(sect + 64);
+        // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS; wholly in what was mapped.
+        if (!(flags & 0x80000400u) || at < addr || at - addr > len || bytes > len - (at - addr)) continue;
+        auto* w = reinterpret_cast<uint32_t*>(at);
+        for (uint64_t j = 0; j < bytes / 4; ++j) {
+          if (const uint32_t plain = isa_compat::plain_word(w[j])) {
+            w[j] = plain;
+            ++words;
+          }
+        }
+      }
+    }
+    off += size;
+  }
+  if (!words) return;
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  isa_compat::note_plain_at_load(words);
+  ILOG(kLoad, "plain-load: %llu words at %#llx", (unsigned long long)words, (unsigned long long)addr);
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
@@ -791,6 +860,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
+    isa_compat::note_dyld(slide, slide + aligned_total);
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
@@ -847,6 +917,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 dyld_tramp = 0;  // consumed
               }
             }
+            if (fileoff == 0) rewrite_pauth_image(vmaddr, filesize);
           }
           mprotect(r, mapped, prot);
           if (fileoff == 0) mh = vmaddr;

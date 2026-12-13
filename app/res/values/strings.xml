@@ -168,7 +168,7 @@
     <string name="settings_mac_sound_on">macOS plays through the tablet\'s speaker</string>
     <string name="settings_mac_sound_off">Off: macOS has no sound device</string>
     <string name="settings_mac_fast_code">Faster M1 code (experimental)</string>
-    <string name="settings_mac_fast_code_on">M1 instructions the tablet lacks are rewritten once instead of emulated each time</string>
+    <string name="settings_mac_fast_code_on">M1 instructions the tablet lacks are rewritten as programs load, instead of emulated each time</string>
     <string name="settings_mac_fast_code_off">Off: emulated each time (the stable way)</string>
     <string name="settings_mac_touch">Direct touch (experimental)</string>
     <string name="settings_mac_touch_on">The pointer goes where you touch: touch to click, move to drag, two fingers to scroll, a two-finger tap to right-click</string>
