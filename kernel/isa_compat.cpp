@@ -15,6 +15,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "loader.h"
@@ -754,13 +755,82 @@ void patch_site(uint64_t site, uint32_t insn) {
   g_patch_lock.clear(std::memory_order_release);
 }
 
-// Now and then: how many instructions this process did in software, and how many sites
-// were rewritten. Lines at 2^14, 2^16, ... traps.
-void count_trap() {
+// The sites that trap most (an approximate table: a race costs a count, never a crash), for
+// the log: which instruction, where, how often.
+constexpr int kHotSites = 256;
+struct HotSite { std::atomic<uint64_t> pc; std::atomic<uint32_t> insn; std::atomic<uint64_t> hits; };
+HotSite g_hot[kHotSites];
+
+void note_site(uint64_t pc, uint32_t insn) {
+  uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ull;
+  for (int probe = 0; probe < 8; ++probe) {
+    HotSite& e = g_hot[(h >> 56 ^ h) % kHotSites];
+    uint64_t cur = e.pc.load(std::memory_order_relaxed);
+    if (cur == pc) {
+      e.hits.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    if (cur == 0 && e.pc.compare_exchange_strong(cur, pc, std::memory_order_relaxed)) {
+      e.insn.store(insn, std::memory_order_relaxed);
+      e.hits.store(1, std::memory_order_relaxed);
+      return;
+    }
+    h += 0x632BE59BD9B4E019ull;
+  }
+}
+
+// The cache image `pc` is in and its offset (" (QuartzCore+0x1234)"), or where it is otherwise.
+void name_site(uint64_t pc, char* out, size_t cap) {
+  snprintf(out, cap, " (%s)", vm::in_ro_cache(pc, 4) ? "shared cache" : "outside the cache");
+  const uint64_t base = loader::g_cache.base;
+  if (!base || !vm::in_ro_cache(pc, 4)) return;
+  uint32_t images[2];
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  uint64_t best = 0;
+  uint32_t best_path = 0;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + i * sizeof info), sizeof info);
+    if (info.address <= pc && info.address > best) {
+      best = info.address;
+      best_path = info.path_offset;
+    }
+  }
+  if (!best) return;
+  const char* path = reinterpret_cast<const char*>(base + best_path);
+  const char* name = strrchr(path, '/');
+  snprintf(out, cap, " (%s+%#llx)", name ? name + 1 : path, (unsigned long long)(pc - best));
+}
+
+// Now and then: how many instructions this process did in software, how many sites were
+// rewritten, and the sites that trapped most. Lines at 2^14, 2^16, ... traps.
+void count_trap(uint64_t pc, uint32_t insn) {
+  note_site(pc, insn);
   const uint64_t n = g_traps.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n >= (1u << 14) && (n & (n - 1)) == 0 && __builtin_ctzll(n) % 2 == 0)
+  if (n >= (1u << 14) && (n & (n - 1)) == 0 && __builtin_ctzll(n) % 2 == 0) {
     logf("ikernel: %llu instructions done in software so far, %llu sites rewritten to the core's own",
          (unsigned long long)n, (unsigned long long)g_patched.load(std::memory_order_relaxed));
+    if (__builtin_ctzll(n) < 18) return;  // the busiest sites from 2^18 on
+    for (int k = 0; k < 6; ++k) {
+      int top = -1;
+      uint64_t most = 0;
+      for (int i = 0; i < kHotSites; ++i) {
+        const uint64_t hits = g_hot[i].hits.load(std::memory_order_relaxed);
+        if (hits > most) {
+          most = hits;
+          top = i;
+        }
+      }
+      if (top < 0) break;
+      char where[160];
+      const uint64_t site = g_hot[top].pc.load(std::memory_order_relaxed);
+      name_site(site, where, sizeof where);
+      logf("  busiest %d: insn %08x at %#llx%s, %llu times", k + 1, g_hot[top].insn.load(std::memory_order_relaxed),
+           (unsigned long long)site, where, (unsigned long long)most);
+      g_hot[top].hits.store(0, std::memory_order_relaxed);  // said: counted afresh from here
+    }
+  }
 }
 
 bool m1_baseline(mcontext_t& m, uint32_t insn) {
@@ -783,6 +853,10 @@ void reset() {
   g_keep_lo = g_keep_hi = 0;
   g_traps.store(0, std::memory_order_relaxed);
   g_patched.store(0, std::memory_order_relaxed);
+  for (HotSite& e : g_hot) {
+    e.pc.store(0, std::memory_order_relaxed);
+    e.hits.store(0, std::memory_order_relaxed);
+  }
   g_patch_lock.clear(std::memory_order_release);
 }
 
@@ -843,27 +917,28 @@ bool emulate(ucontext_t* uc) {
     if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
     const uint64_t site = m.pc;
     m.pc += 4;
-    count_trap();
+    count_trap(site, insn);
     if (op == 0xd53be020u) patch_site(site, insn);
     return true;
   }
   {
     const uint64_t site = m.pc;
     if (m1_baseline(m, insn)) {
-      count_trap();
+      count_trap(site, insn);
       if (g_ilrcpc && (insn & 0x3f200c00u) == 0x19000000u) patch_site(site, insn);
       return true;
     }
   }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
+  const uint64_t at = m.pc;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
     if (!jscvt(m, insn)) return false;
-    count_trap();
+    count_trap(at, insn);
     return true;
   }
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u) {
     if (!sha3(m, insn)) return false;
-    count_trap();
+    count_trap(at, insn);
     return true;
   }
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
@@ -872,21 +947,20 @@ bool emulate(ucontext_t* uc) {
     const unsigned rm = (insn >> 16) & 31;
     if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
     m.pc += 4;
-    count_trap();
+    count_trap(at, insn);
     return true;
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u) {
     if (!ldapr(m, insn)) return false;
-    count_trap();
+    count_trap(at, insn);
     return true;
   }
   if (!g_address_pac) return false;
-  const uint64_t site = m.pc;
   if (!address_pac(m, insn)) return false;
-  count_trap();
+  count_trap(at, insn);
   // Off by default: with it on, the tablet's boot looped (the logo, a cursor on black, the
   // logo again) after it had reached the desktop without it. Settings turns it on to try.
-  if (g_rewrite_pauth) patch_word(site, insn, plain_pauth(insn));
+  if (g_rewrite_pauth) patch_word(at, insn, plain_pauth(insn));
   return true;
 }
 

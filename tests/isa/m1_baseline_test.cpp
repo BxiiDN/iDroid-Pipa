@@ -16,6 +16,19 @@ char g_log_only[256];
 void logf(const char* fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }
 [[noreturn]] void fatal(const char* fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); abort(); }
 }
+// What isa_compat rewrites sites with: here no site is in the guest's shared region, so none
+// is rewritten and every case is emulated.
+#include "loader.h"
+#include "vm.h"
+namespace idroid::loader {
+SharedCache g_cache;
+uint64_t trampoline_near(uint64_t, uint64_t, uint64_t) { return 0; }
+}
+namespace idroid::vm {
+bool in_ro_cache(uint64_t, uint64_t) { return false; }
+bool write_code(uint64_t, const void*, size_t) { return false; }
+void mark(uint64_t, uint64_t, bool) {}
+}
 struct Case { uint32_t insn; const char* text; };
 static const Case kCases[] = {
 #include "m1-baseline.inc"
