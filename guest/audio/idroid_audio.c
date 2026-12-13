@@ -71,9 +71,11 @@ static const AudioStreamBasicDescription kFormat = {
     .mBitsPerChannel = 16,
 };
 
-// What the audio server mixes in. iOS's mixes in the device's own 16-bit format; macOS's HAL
-// mixes in 32-bit float for a plug-in's stream (its virtual format), which the driver turns
-// into the 16-bit samples the link carries.
+// What the audio server mixes in. iOS's mixes in the device's own 16-bit format. On macOS the
+// speaker's stream is 32-bit float both ways (virtual and physical, as BlackHole's is): the
+// HAL handed coreaudiod's in-process driver its mix in the physical format, so with a 16-bit
+// physical format the float reading of it was noise. The driver turns the float mix into the
+// 16-bit samples the link carries.
 #if TARGET_OS_OSX
 static const AudioStreamBasicDescription kMixFormat = {
     .mSampleRate = kSampleRate,
@@ -85,8 +87,10 @@ static const AudioStreamBasicDescription kMixFormat = {
     .mChannelsPerFrame = kChannels,
     .mBitsPerChannel = 32,
 };
+#define kPhysicalFormat kMixFormat
 #else
 #define kMixFormat kFormat
+#define kPhysicalFormat kFormat
 #endif
 
 // The actuator's: the same but for its one channel.
@@ -361,14 +365,16 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioStreamPropertyLatency: PUT(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
           PUT(AudioStreamBasicDescription, index == kActuator ? *format : kMixFormat);
-        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, *format);
+        case kAudioStreamPropertyPhysicalFormat:
+          PUT(AudioStreamBasicDescription, index == kActuator ? *format : kPhysicalFormat);
         case kAudioStreamPropertyAvailableVirtualFormats: {
           const AudioStreamRangedDescription kFormats[1] = {
               {index == kActuator ? *format : kMixFormat, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
         }
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-          const AudioStreamRangedDescription kFormats[1] = {{*format, {kSampleRate, kSampleRate}}};
+          const AudioStreamRangedDescription kFormats[1] = {
+              {index == kActuator ? *format : kPhysicalFormat, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
         }
       }
@@ -452,7 +458,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       const AudioStreamBasicDescription* f = inData;
       const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat
                                                : address->mSelector == kAudioStreamPropertyVirtualFormat ? &kMixFormat
-                                                                                                          : &kFormat;
+                                                                                                          : &kPhysicalFormat;
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
