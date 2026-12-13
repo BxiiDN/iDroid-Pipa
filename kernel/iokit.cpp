@@ -31,7 +31,6 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
-#include "proc.h"
 #include "shm.h"
 #include "signals.h"
 #include "shm.h"
@@ -2138,8 +2137,8 @@ void note_touch(const hostlink::Input& in) {
   const HidService* t = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
   const HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
   const HidService* d = t ? t : p;
-  logf("ikernel: touch %u (pid %d): finger %u phase %u at %.3f,%.3f -> %s, queue %s, port %u, mode %s, %zu services",
-       seen, proc::self_pid(), in.a, in.b, in.x, in.y, t ? "touch screen" : p ? "pointer" : "no service",
+  logf("ikernel: touch %u (host pid %d): finger %u phase %u at %.3f,%.3f -> %s, queue %s, port %u, mode %s, %zu services",
+       seen, static_cast<int>(getpid()), in.a, in.b, in.x, in.y, t ? "touch screen" : p ? "pointer" : "no service",
        d && d->queue ? "mapped" : "none", d ? d->notify_port : 0, g_touch_direct ? "direct" : "trackpad", g_hid.size());
 }
 
