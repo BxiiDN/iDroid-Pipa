@@ -627,11 +627,31 @@ bool poll_children() {
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
+// Programs macOS does not get to start here. OtherUsersStorageExtension (System Settings >
+// General > Storage, the space of the Mac's other users: on the tablet there is only one)
+// spun in SystemMigration with a core to itself for as long as it ran, minutes on end, with
+// or without the Faster switches; its pane kept saying "Loading items...". Refused, it is a
+// category the pane does without.
+static bool refused_program(const char* gpath) {
+  static const char* const kRefused[] = {"/OtherUsersStorageExtension"};
+  if (!identity::mac()) return false;
+  const size_t len = strlen(gpath);
+  for (const char* tail : kRefused) {
+    const size_t t = strlen(tail);
+    if (len >= t && !strcmp(gpath + len - t, tail)) {
+      logf("ikernel: %s is not started here (it only spins)", gpath);
+      return true;
+    }
+  }
+  return false;
+}
+
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (refused_program(gpath)) return trap::Sys::fail(d::ENOENT_);
 
   short flags = 0;
   uint64_t fa = 0, pa = 0;
@@ -1036,6 +1056,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (refused_program(gpath)) return trap::Sys::fail(d::ENOENT_);
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
