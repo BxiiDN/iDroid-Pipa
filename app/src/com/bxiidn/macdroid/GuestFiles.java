@@ -32,15 +32,17 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
-            // The speaker's driver built for macOS (scripts/build-audio.sh), where macOS's audio
-            // server looks for third-party drivers.
-            File hal = new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver");
+            // The speaker's driver built for macOS (scripts/build-audio.sh), in /System/Library/Audio/Plug-Ins/HAL, beside Apple's own drivers, which coreaudiod
+            // runs in its own process. From /Library it ran the driver in its helper for drivers
+            // that are not Apple's (Core-Audio-Driver-Service), which got every mix as silence
+            // (the samples macOS wrote to the speaker were all 0).
+            File hal = new File(root, "System/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver");
+            deleteTree(new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));  // where it was
             if (MacExperiments.on(c, MacExperiments.SOUND)) {
                 copy(c, "assets/audio-mac/iDroidAudio.driver/", hal);
                 // The app's umask (0077) leaves what it makes to itself alone: macOS's audio
-                // server runs as _coreaudiod, and has to read the driver and look through its
-                // folders.
-                openUp(new File(root, "Library/Audio"));
+                // server runs as _coreaudiod, and has to read the driver.
+                openUp(hal);
             } else {
                 deleteTree(hal);  // Settings: sound off, macOS as it boots without it
             }
