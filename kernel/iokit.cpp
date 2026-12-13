@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <atomic>
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
@@ -3067,7 +3068,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "IOSurfaceRoot") {
         iosurface::Props props;
         bool have = selector == 0 && surface_props(inband, &props);
-        if (selector == 0 && !have) { out.ret = kIOReturnBadArgument; return true; }
+        if (selector == 0 && !have) {
+          // Properties this parser does not read: said (with all their bytes, once a process,
+          // then once in 2000), since the creator asks again and again.
+          static std::atomic<uint32_t> unread{0};
+          const uint32_t n = unread++;
+          if (n == 0 || n % 2000 == 0) {
+            logf("ikernel: IOSurface create %u: its %zu bytes of properties are not read here", n + 1, inband.size());
+            for (size_t o = 0; o < inband.size() && o < 4096 && n == 0; o += 64) {
+              char line[64 * 3 + 1];
+              int k = 0;
+              for (size_t i = o; i < inband.size() && i < o + 64; ++i)
+                k += snprintf(line + k, sizeof line - k, "%02x", static_cast<uint8_t>(inband[i]));
+              logf("  props %04zx: %s", o, line);
+            }
+          }
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
         std::vector<uint8_t> so;
         int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
         if (r) {
