@@ -1231,6 +1231,33 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+// Profile for logs: the compositor's frames, every 2 s of them their rate and the longest gap
+// between two, with this process's calls to the GPU's host over the same time (how long the
+// GPU's answers take, against how long a frame may).
+void note_frame() {
+  static uint64_t window_start = 0, last = 0, longest = 0, frames = 0;
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  if (!window_start) window_start = now;
+  if (last && now - last > longest) longest = now - last;
+  last = now;
+  ++frames;
+  if (now - window_start < 2000000000ull) return;
+  uint64_t calls, total, max;
+  uint32_t op, selector;
+  gpu::take_call_stats(&calls, &total, &max, &op, &selector);
+  const double secs = static_cast<double>(now - window_start) / 1e9;
+  logf("ikernel: frames: %.1f a second over %.1f s, longest gap %.0f ms; GPU calls %llu, %.2f ms each on "
+       "average, longest %.1f ms (op %u, selector %u)",
+       static_cast<double>(frames) / secs, secs, static_cast<double>(longest) / 1e6, (unsigned long long)calls,
+       calls ? static_cast<double>(total) / 1e6 / static_cast<double>(calls) : 0.0, static_cast<double>(max) / 1e6,
+       op, selector);
+  window_start = now;
+  frames = 0;
+  longest = 0;
+}
+
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
@@ -1274,6 +1301,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
+  if (profile_on()) note_frame();
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);

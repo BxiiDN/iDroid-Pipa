@@ -59,6 +59,7 @@ void profile_thread_stop() {
 }  // namespace
 
 void set_profile(bool on) { g_profile = on; }
+bool profile_on() { return g_profile; }
 
 void profile_thread_start() {
   if (!g_profile) return;

@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -226,8 +227,39 @@ int dial() {
 
 // One request and its reply. The reply's bytes past its header land in `bytes`, a file it
 // carries in *passed.
+// Profile for logs: the GPU host's calls of this process, how many and how long (send to
+// reply), read and cleared by take_call_stats.
+std::atomic<uint64_t> g_calls{0}, g_calls_ns{0}, g_calls_max_ns{0};
+std::atomic<uint32_t> g_calls_max_op{0}, g_calls_max_selector{0};
+
+uint64_t now_ns() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+bool exchange_timed(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
+                    std::vector<uint8_t>& bytes, int* passed);
+
 bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
               std::vector<uint8_t>& bytes, int* passed = nullptr) {
+  const uint64_t t0 = now_ns();
+  const bool ok = exchange_timed(fd, rq, struct_in, rp, bytes, passed);
+  const uint64_t dt = now_ns() - t0;
+  g_calls.fetch_add(1, std::memory_order_relaxed);
+  g_calls_ns.fetch_add(dt, std::memory_order_relaxed);
+  uint64_t max = g_calls_max_ns.load(std::memory_order_relaxed);
+  while (dt > max && !g_calls_max_ns.compare_exchange_weak(max, dt, std::memory_order_relaxed)) {
+  }
+  if (dt >= max) {
+    g_calls_max_op.store(rq.op, std::memory_order_relaxed);
+    g_calls_max_selector.store(rq.selector, std::memory_order_relaxed);
+  }
+  return ok;
+}
+
+bool exchange_timed(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
+                    std::vector<uint8_t>& bytes, int* passed) {
   iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
                   {const_cast<void*>(struct_in), rq.struct_in_size}};
   msghdr msg{};
@@ -272,6 +304,18 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   else if (got >= 0) ::close(got);
   return ok;
 }
+
+}  // namespace
+
+void take_call_stats(uint64_t* calls, uint64_t* total_ns, uint64_t* max_ns, uint32_t* max_op, uint32_t* max_selector) {
+  *calls = g_calls.exchange(0, std::memory_order_relaxed);
+  *total_ns = g_calls_ns.exchange(0, std::memory_order_relaxed);
+  *max_ns = g_calls_max_ns.exchange(0, std::memory_order_relaxed);
+  *max_op = g_calls_max_op.load(std::memory_order_relaxed);
+  *max_selector = g_calls_max_selector.load(std::memory_order_relaxed);
+}
+
+namespace {
 
 // A connection of this process's client for one call, the client opened at the first.
 int take_connection(uint32_t* generation) {

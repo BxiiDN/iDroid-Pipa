@@ -94,6 +94,7 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // where its time went. Only guest threads take the signal, as kDumpSignal; SA_RESTART.
 inline constexpr int kProfSignal = 62;  // a real-time signal no guest signal maps to
 void set_profile(bool on);
+bool profile_on();
 // The calling thread's timer (a new thread, or the one thread left after a fork, at exec).
 void profile_thread_start();
 // A new program (exec): its own counts, and the timer of the thread that runs it.

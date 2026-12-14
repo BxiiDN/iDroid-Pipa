@@ -87,6 +87,9 @@ void event_signal(uint64_t name, uint64_t value);
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 // its part of the frame against (kernel/gpu_link.h's kPresent).
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+// Profile for logs: this process's calls to the GPU's host since the last take (how many, their
+// time from send to reply in all, the longest and its op and selector); the counts start again.
+void take_call_stats(uint64_t* calls, uint64_t* total_ns, uint64_t* max_ns, uint32_t* max_op, uint32_t* max_selector);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //
