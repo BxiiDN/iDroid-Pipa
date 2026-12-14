@@ -828,7 +828,7 @@ func macPruneStamp() string {
 		// "4": Spotlight.app's agent run at load and chronod kept; "3": its agent kept running too (its search in the menu bar), and the log
 		// says what became of it; a root
 		// pruned with Spotlight on before that is pruned again.
-		return macLaunchdPruneVersion + "spotlight 5\n"
+		return macLaunchdPruneVersion + "spotlight 6\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -933,6 +933,12 @@ func pruneMacLaunchd(root string) error {
 			}
 			label, _ := job["Label"].(string)
 			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
+			// With Spotlight on, the log names every job whose Disabled depends on the new
+			// Spotlight's flag (what takes Spotlight.app's place) and what becomes of it.
+			if macSpotlight && strings.Contains(fmt.Sprint(job["Disabled"]), "Campo") {
+				fmt.Printf("launchd: Campo job %s (%s): Disabled %v, RunAtLoad %v, agent off %v, core %v\n",
+					label, key, job["Disabled"], job["RunAtLoad"], macAgentOff(label), macAgentCore(label))
+			}
 			isAgent := strings.HasPrefix(key, "/System/Library/LaunchAgents/")
 			// Preserve the firmware's activation daemon definition verbatim.
 			if label == "com.apple.mobileactivationd" {
@@ -962,9 +968,11 @@ func pruneMacLaunchd(root string) error {
 				_, ka := job["KeepAlive"]
 				spotlightAgent = fmt.Sprintf("kept (%s; its own RunAtLoad %v, KeepAlive %v): %v", key, ral, ka, job)
 				if macSpotlight {
-					// It has no RunAtLoad of its own: whatever starts it on a Mac (the login, its
-					// hotkey, the menu bar's control) did not here, so it starts with the session.
+					// Its RunAtLoad is false and KeepAlive only after its first demand, and it is
+					// Disabled where the feature flag IntelligenceFlow/Campo is on (the new
+					// Spotlight, elsewhere): with the switch it runs with the session, enabled.
 					job["RunAtLoad"] = true
+					job["Disabled"] = false
 				}
 			}
 			if label == "com.apple.WindowServer" {
@@ -1109,6 +1117,7 @@ func pruneMacLaunchd(root string) error {
 			dstPath := filepath.Join(laDir, e.Name())
 			if macSpotlight && label == "com.apple.Spotlight" {
 				job["RunAtLoad"] = true
+				job["Disabled"] = false
 				if out, err := plist.Marshal(job, plist.XMLFormat); err == nil {
 					rawAgent = out
 				}
