@@ -24,6 +24,8 @@ import android.content.Context;
  *   the log, for finding what makes macOS slow. Costs a little.
  * - fast messages: ikernel --ipc-spin, the IPC lock and message waits look a few tens of
  *   microseconds before they sleep (a reply, a release often comes that soon).
+ * - battery: fwprep registry -battery, the battery service in macOS's registry with the
+ *   tablet's level and charger, for the battery in the menu bar.
  *
  * Read when macOS boots: a change takes effect at the next boot.
  */
@@ -35,6 +37,7 @@ final class MacExperiments {
     static final String SPOTLIGHT = "mac_spotlight";
     static final String PROFILE = "mac_profile";
     static final String FAST_IPC = "mac_ipc_spin";
+    static final String BATTERY = "mac_battery";
 
     private MacExperiments() { }
 

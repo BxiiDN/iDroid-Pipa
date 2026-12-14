@@ -144,6 +144,8 @@ final class GuestFiles {
         File tree = new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
         java.util.List<String> cmd = new java.util.ArrayList<>(
                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
+        // macOS: the battery service, for the menu bar's battery and charger (Settings).
+        if (MacExperiments.on(c, MacExperiments.BATTERY)) cmd.add("-battery");
         if (tree.exists()) cmd.add(tree.getPath());
         try {
             Process p = new ProcessBuilder(cmd)

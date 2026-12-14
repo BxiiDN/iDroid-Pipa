@@ -58,11 +58,10 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 // --ipc-spin (Settings: Faster messages, off by default): a locker looks longer before it
-// sleeps, and a waiter looks at its word a while before it sleeps on it. The profile:
-// WindowServer spent 6-9% of its CPU sleeping on and waking for the IPC lock and replies
-// that come a few microseconds later; each sleep is a futex call on both sides and a wait
-// to be scheduled again.
-constexpr uint64_t kSpinLookUs = 20, kSpinWaitUs = 30;
+// sleeps on the IPC lock (20 us, not 4). A first version also had every wait look at its word
+// for 30 us before sleeping: WindowServer's profile showed 11% of its CPU spent so, the replies
+// it waits for coming later than that, and it was taken out.
+constexpr uint64_t kSpinLookUs = 20;
 bool g_ipc_spin = false;
 
 inline uint64_t ticks() {
@@ -160,16 +159,6 @@ void wake_all(std::atomic<uint32_t>* w) {
 void set_ipc_spin(bool on) { g_ipc_spin = on; }
 
 bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
-  if (interrupted) *interrupted = false;
-  if (g_ipc_spin && timeout_ns != 0) {
-    // A change soon after is the common case (a reply, a lock's release): look first.
-    static const uint64_t kLimit = us_ticks(kSpinWaitUs);
-    const uint64_t t0 = ticks();
-    do {
-      if (w->load(std::memory_order_acquire) != expect) return true;
-      asm volatile("yield");
-    } while (ticks() - t0 < kLimit);
-  }
   struct timespec ts, *tp = nullptr;
   if (timeout_ns >= 0) {
     ts = {static_cast<time_t>(timeout_ns / 1000000000), static_cast<long>(timeout_ns % 1000000000)};

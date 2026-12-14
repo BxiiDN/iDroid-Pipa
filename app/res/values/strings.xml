@@ -176,8 +176,11 @@
     <string name="settings_mac_fast_ipc">Faster messages (experimental)</string>
     <string name="settings_mac_fast_ipc_on">Programs wait a moment for a reply before sleeping</string>
     <string name="settings_mac_fast_ipc_off">Off: they sleep at once (the stable way)</string>
+    <string name="settings_mac_battery">Battery in the menu bar (experimental)</string>
+    <string name="settings_mac_battery_on">macOS shows the tablet\'s battery level and charger</string>
+    <string name="settings_mac_battery_off">Off: macOS sees no battery</string>
     <string name="settings_mac_spotlight">Spotlight (experimental)</string>
-    <string name="settings_mac_spotlight_on">Search and the Storage pane work; the first indexing after boot is heavy</string>
+    <string name="settings_mac_spotlight_on">Spotlight runs, with its search in the menu bar; the first indexing after boot is heavy</string>
     <string name="settings_mac_spotlight_off">Off: no indexing, no Spotlight search (the light way)</string>
     <string name="settings_mac_profile">Profile for logs</string>
     <string name="settings_mac_profile_on">The log says where each program spends its CPU time (costs a little)</string>

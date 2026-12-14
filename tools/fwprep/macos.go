@@ -283,6 +283,9 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		},
 	}
 	services = append(services, physical)
+	if macBattery {
+		services = append(services, batteryService(id))
+	}
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,
@@ -796,6 +799,18 @@ var macSpotlightLabels = map[string]bool{
 	"com.apple.corespotlightservice": true,
 }
 
+// macAgentCore: an agent kept as it is (run at login, kept alive), not left to run on demand.
+// With Spotlight on, Spotlight.app too: the search in the menu bar is its.
+func macAgentCore(label string) bool {
+	return macCoreAgents[label] || (macSpotlight && label == "com.apple.Spotlight")
+}
+
+// macBattery (fwprep registry -battery, the app's Battery switch, off by default): the Mac's
+// registry has the battery service the phones' have (AppleSmartBattery, an IOPMPowerSource
+// ikernel overlays with the tablet's readings), so powerd and the menu bar show a battery and
+// the charger. Its stamp says so, so switching makes the registry again.
+var macBattery bool
+
 func macDaemonOff(label string) bool {
 	return macDisabledDaemons[label] && !(macSpotlight && macSpotlightLabels[label])
 }
@@ -934,7 +949,7 @@ func pruneMacLaunchd(root string) error {
 				env["CA_DISABLE_SCL_CURSOR"] = "1"
 			}
 			if isAgent {
-				if macCoreAgents[label] || macCoreAgents[baseLabel] {
+				if macAgentCore(label) || macAgentCore(baseLabel) {
 					continue
 				}
 				delete(job, "RunAtLoad")
@@ -1065,7 +1080,7 @@ func pruneMacLaunchd(root string) error {
 				}
 			}
 			dstPath := filepath.Join(laDir, e.Name())
-			if macCoreAgents[label] || macCoreAgents[baseLabel] {
+			if macAgentCore(label) || macAgentCore(baseLabel) {
 				if err := os.WriteFile(dstPath, rawAgent, 0o444); err != nil {
 					return err
 				}

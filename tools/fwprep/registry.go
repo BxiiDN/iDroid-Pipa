@@ -777,6 +777,9 @@ func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
 		return watchRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "Mac") {
+		if macBattery {
+			return macRegistryVersion + "battery\n"
+		}
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
@@ -893,7 +896,9 @@ func registryCmd(args []string) error {
 	fl := flag.NewFlagSet("registry", flag.ExitOnError)
 	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
 	camera := fl.Bool("camera", false, "include the experimental D27 camera and preview scaler in an output registry")
+	battery := fl.Bool("battery", false, "macOS: give the registry the battery service")
 	fl.Parse(args)
+	macBattery = *battery
 	if *root != "" {
 		if *camera || fl.NArg() > 1 {
 			usage()
