@@ -1281,3 +1281,16 @@ func TestMacSpotlightSwitch(t *testing.T) {
 		t.Fatal("Spotlight on: the stamp differs, so the cache is made again")
 	}
 }
+
+func TestMacCampoJob(t *testing.T) {
+	defer func() { macSpotlight = false }()
+	job := map[string]any{"Disabled": map[string]any{"#IfFeatureFlagEnabled": "IntelligenceFlow/Campo", "#Then": false, "#Else": true}}
+	macSpotlight = false
+	if macCampoJob("com.apple.x", job) {
+		t.Fatal("Spotlight off: no job is the new Spotlight's")
+	}
+	macSpotlight = true
+	if !macCampoJob("com.apple.x", job) || macCampoJob("com.apple.Spotlight", job) || macCampoJob("com.apple.y", map[string]any{}) {
+		t.Fatal("Spotlight on: a job whose Disabled turns on Campo, Spotlight.app's own aside")
+	}
+}

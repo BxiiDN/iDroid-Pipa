@@ -813,6 +813,12 @@ func macAgentCore(label string) bool {
 // the charger. Its stamp says so, so switching makes the registry again.
 var macBattery bool
 
+// macCampoJob: with Spotlight on, a job of the new Spotlight (one whose Disabled turns on the
+// feature flag IntelligenceFlow/Campo), other than Spotlight.app's own.
+func macCampoJob(label string, job map[string]any) bool {
+	return macSpotlight && label != "com.apple.Spotlight" && strings.Contains(fmt.Sprint(job["Disabled"]), "Campo")
+}
+
 func macDaemonOff(label string) bool {
 	return macDisabledDaemons[label] && !(macSpotlight && macSpotlightLabels[label])
 }
@@ -828,7 +834,7 @@ func macPruneStamp() string {
 		// "4": Spotlight.app's agent run at load and chronod kept; "3": its agent kept running too (its search in the menu bar), and the log
 		// says what became of it; a root
 		// pruned with Spotlight on before that is pruned again.
-		return macLaunchdPruneVersion + "spotlight 6\n"
+		return macLaunchdPruneVersion + "spotlight 7\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -945,12 +951,15 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			prog := macJobProgram(job)
-			if isAgent {
-				if macAgentOff(label) || macAgentOff(baseLabel) {
-					delete(lds, key)
-					continue
-				}
-			} else if macDaemonOff(label) {
+			// With Spotlight on, the new Spotlight's jobs (their Disabled turns on the feature
+			// flag IntelligenceFlow/Campo) are kept as the firmware has them: neither pruned nor
+			// left to run on demand.
+			campo := macCampoJob(label, job)
+			if !campo && isAgent && (macAgentOff(label) || macAgentOff(baseLabel)) {
+				delete(lds, key)
+				continue
+			}
+			if !campo && !isAgent && macDaemonOff(label) {
 				delete(lds, key)
 				continue
 			}
@@ -974,6 +983,9 @@ func pruneMacLaunchd(root string) error {
 					job["RunAtLoad"] = true
 					job["Disabled"] = false
 				}
+			}
+			if campo {
+				continue
 			}
 			if label == "com.apple.WindowServer" {
 				env, _ := job["EnvironmentVariables"].(map[string]any)
@@ -1098,15 +1110,13 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			baseLabel := strings.TrimSuffix(e.Name(), ".plist")
-			if macDaemonOff(baseLabel) || macAgentOff(baseLabel) {
-				continue
-			}
 			var job map[string]any
 			if _, err := plist.Unmarshal(rawAgent, &job); err != nil || job == nil {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if macDaemonOff(label) || macAgentOff(label) {
+			campo := macCampoJob(label, job)
+			if !campo && (macDaemonOff(baseLabel) || macAgentOff(baseLabel) || macDaemonOff(label) || macAgentOff(label)) {
 				continue
 			}
 			if prog := macJobProgram(job); prog != "" {
@@ -1122,7 +1132,7 @@ func pruneMacLaunchd(root string) error {
 					rawAgent = out
 				}
 			}
-			if macAgentCore(label) || macAgentCore(baseLabel) {
+			if campo || macAgentCore(label) || macAgentCore(baseLabel) {
 				if err := os.WriteFile(dstPath, rawAgent, 0o444); err != nil {
 					return err
 				}
