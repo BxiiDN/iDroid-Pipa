@@ -1234,6 +1234,18 @@ std::atomic<bool> g_front_on_host{false};
 // Profile for logs: the compositor's frames, every 2 s of them their rate and the longest gap
 // between two, with this process's calls to the GPU's host over the same time (how long the
 // GPU's answers take, against how long a frame may).
+// And for each swap shown: how long it stood in the queue before this thread took it, and how
+// long this thread then waited for the GPU to finish its picture (the swap's wait events).
+std::atomic<uint64_t> g_swap_queued_ns{0}, g_swap_queued_max{0}, g_swap_gpu_ns{0}, g_swap_gpu_max{0},
+    g_swap_count{0};
+void note_swap_waits(uint64_t queued, uint64_t gpu) {
+  g_swap_count.fetch_add(1, std::memory_order_relaxed);
+  g_swap_queued_ns.fetch_add(queued, std::memory_order_relaxed);
+  g_swap_gpu_ns.fetch_add(gpu, std::memory_order_relaxed);
+  if (queued > g_swap_queued_max.load(std::memory_order_relaxed)) g_swap_queued_max.store(queued);
+  if (gpu > g_swap_gpu_max.load(std::memory_order_relaxed)) g_swap_gpu_max.store(gpu);
+}
+
 void note_frame() {
   static uint64_t window_start = 0, last = 0, longest = 0, frames = 0;
   timespec ts;
@@ -1253,6 +1265,14 @@ void note_frame() {
        static_cast<double>(frames) / secs, secs, static_cast<double>(longest) / 1e6, (unsigned long long)calls,
        calls ? static_cast<double>(total) / 1e6 / static_cast<double>(calls) : 0.0, static_cast<double>(max) / 1e6,
        op, selector);
+  const uint64_t swaps = g_swap_count.exchange(0);
+  if (swaps)
+    logf("ikernel: frames: each swap waited %.1f ms on average for the GPU's picture (longest %.1f), "
+         "%.1f ms in the queue before (longest %.1f)",
+         static_cast<double>(g_swap_gpu_ns.exchange(0)) / 1e6 / static_cast<double>(swaps),
+         static_cast<double>(g_swap_gpu_max.exchange(0)) / 1e6,
+         static_cast<double>(g_swap_queued_ns.exchange(0)) / 1e6 / static_cast<double>(swaps),
+         static_cast<double>(g_swap_queued_max.exchange(0)) / 1e6);
   window_start = now;
   frames = 0;
   longest = 0;
@@ -1401,10 +1421,12 @@ void* show_swaps(void*) {
       continue;
     }
     const uint64_t taken_ms = frames_now_ms();
+    const uint64_t wait_from = profile_on() ? frames_now_ns() : 0;
     for (const SwapEvent& e : swap.waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+    if (wait_from) note_swap_waits(wait_from - swap.queued_ns, frames_now_ns() - wait_from);
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
