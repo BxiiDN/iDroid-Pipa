@@ -64,7 +64,13 @@ int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vect
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t, uint64_t) {}
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
+void take_call_stats(uint64_t* calls, uint64_t* total, uint64_t* max, uint32_t* op, uint32_t* selector) {
+  *calls = *total = *max = 0;
+  *op = *selector = 0;
+}
 }  // namespace gpu
+
+bool profile_on() { return false; }
 
 namespace hostlink {
 int g_refresh_hz = 60;
