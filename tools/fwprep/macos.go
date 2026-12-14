@@ -823,7 +823,9 @@ func macAgentOff(label string) bool {
 // Spotlight is in (without it the stamp is as before, so nothing is made again for that).
 func macPruneStamp() string {
 	if macSpotlight {
-		return macLaunchdPruneVersion + "spotlight\n"
+		// "2": Spotlight.app's agent kept running too (its search in the menu bar); a root
+		// pruned with Spotlight on before that is pruned again.
+		return macLaunchdPruneVersion + "spotlight 2\n"
 	}
 	return macLaunchdPruneVersion
 }
