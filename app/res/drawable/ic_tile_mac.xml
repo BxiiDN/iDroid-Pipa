@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The quick settings tile's icon: the launcher's one-colour laptop (ic_launcher_monochrome),
+     its drawing moved into a 64-unit square. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <group android:translateX="-22" android:translateY="-21">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M36,34 L72,34 Q76,34 76,38 L76,64 L32,64 L32,38 Q32,34 36,34 Z M36,38 L36,60 L72,60 L72,38 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M47,44 h2.5 v5 h-2.5 Z M58.5,44 h2.5 v5 h-2.5 Z" />
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="2.2"
+            android:strokeLineCap="round"
+            android:pathData="M46,53 Q54,58.5 62,53" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M26,66 L82,66 L82,68 Q82,72 78,72 L30,72 Q26,72 26,68 Z" />
+    </group>
+</vector>

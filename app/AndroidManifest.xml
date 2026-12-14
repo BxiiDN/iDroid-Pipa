@@ -63,6 +63,17 @@
             android:authorities="com.bxiidn.macdroid.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- The "macOS" tile of the quick settings (Control Center, Edit and sort): opens macDroid. -->
+        <service
+            android:name=".MacTile"
+            android:exported="true"
+            android:label="macOS"
+            android:icon="@drawable/ic_tile_mac"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <service
             android:name=".DownloadService"
             android:exported="false"
