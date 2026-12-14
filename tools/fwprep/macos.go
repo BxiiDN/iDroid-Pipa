@@ -823,9 +823,10 @@ func macAgentOff(label string) bool {
 // Spotlight is in (without it the stamp is as before, so nothing is made again for that).
 func macPruneStamp() string {
 	if macSpotlight {
-		// "2": Spotlight.app's agent kept running too (its search in the menu bar); a root
+		// "3": Spotlight.app's agent kept running too (its search in the menu bar), and the log
+		// says what became of it; a root
 		// pruned with Spotlight on before that is pruned again.
-		return macLaunchdPruneVersion + "spotlight 2\n"
+		return macLaunchdPruneVersion + "spotlight 3\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -888,6 +889,7 @@ func refreshMacLaunchd(root string) error {
 	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macPruneStamp() {
 		return nil
 	}
+	fmt.Printf("launchd: the job cache made again (%q)\n", macPruneStamp())
 	return applyMacLaunchdPruning(root)
 }
 
@@ -913,6 +915,14 @@ func pruneMacLaunchd(root string) error {
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
+	// With Spotlight on, the log says what became of Spotlight.app's agent (the search in the
+	// menu bar): kept, not there, or its program missing from the root.
+	spotlightAgent := "not in the job cache"
+	defer func() {
+		if macSpotlight {
+			fmt.Printf("launchd: com.apple.Spotlight %s\n", spotlightAgent)
+		}
+	}()
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
@@ -938,9 +948,15 @@ func pruneMacLaunchd(root string) error {
 			}
 			if prog != "" {
 				if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
+					if label == "com.apple.Spotlight" {
+						spotlightAgent = "left out: no " + prog
+					}
 					delete(lds, key)
 					continue
 				}
+			}
+			if label == "com.apple.Spotlight" {
+				spotlightAgent = fmt.Sprintf("kept (%s, run at load %v)", key, macAgentCore(label))
 			}
 			if label == "com.apple.WindowServer" {
 				env, _ := job["EnvironmentVariables"].(map[string]any)
