@@ -797,6 +797,8 @@ var macSpotlightLabels = map[string]bool{
 	"com.apple.mds_stores":           true,
 	"com.apple.corespotlightd":       true,
 	"com.apple.corespotlightservice": true,
+	// WidgetKit's: the menu bar's controls (Spotlight's among them) are its extensions.
+	"com.apple.chronod": true,
 }
 
 // macAgentCore: an agent kept as it is (run at login, kept alive), not left to run on demand.
@@ -823,10 +825,10 @@ func macAgentOff(label string) bool {
 // Spotlight is in (without it the stamp is as before, so nothing is made again for that).
 func macPruneStamp() string {
 	if macSpotlight {
-		// "3": Spotlight.app's agent kept running too (its search in the menu bar), and the log
+		// "4": Spotlight.app's agent run at load and chronod kept; "3": its agent kept running too (its search in the menu bar), and the log
 		// says what became of it; a root
 		// pruned with Spotlight on before that is pruned again.
-		return macLaunchdPruneVersion + "spotlight 3\n"
+		return macLaunchdPruneVersion + "spotlight 4\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -956,7 +958,14 @@ func pruneMacLaunchd(root string) error {
 				}
 			}
 			if label == "com.apple.Spotlight" {
-				spotlightAgent = fmt.Sprintf("kept (%s, run at load %v)", key, macAgentCore(label))
+				_, ral := job["RunAtLoad"]
+				_, ka := job["KeepAlive"]
+				spotlightAgent = fmt.Sprintf("kept (%s; its own RunAtLoad %v, KeepAlive %v)", key, ral, ka)
+				if macSpotlight {
+					// It has no RunAtLoad of its own: whatever starts it on a Mac (the login, its
+					// hotkey, the menu bar's control) did not here, so it starts with the session.
+					job["RunAtLoad"] = true
+				}
 			}
 			if label == "com.apple.WindowServer" {
 				env, _ := job["EnvironmentVariables"].(map[string]any)
@@ -1098,6 +1107,12 @@ func pruneMacLaunchd(root string) error {
 				}
 			}
 			dstPath := filepath.Join(laDir, e.Name())
+			if macSpotlight && label == "com.apple.Spotlight" {
+				job["RunAtLoad"] = true
+				if out, err := plist.Marshal(job, plist.XMLFormat); err == nil {
+					rawAgent = out
+				}
+			}
 			if macAgentCore(label) || macAgentCore(baseLabel) {
 				if err := os.WriteFile(dstPath, rawAgent, 0o444); err != nil {
 					return err
