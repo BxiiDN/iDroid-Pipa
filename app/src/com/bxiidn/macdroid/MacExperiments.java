@@ -22,6 +22,8 @@ import android.content.Context;
  *   (search, and the Storage pane in System Settings). Its first indexing is heavy.
  * - profile: ikernel --profile, where each program spends its CPU time, sampled and written to
  *   the log, for finding what makes macOS slow. Costs a little.
+ * - fast messages: ikernel --ipc-spin, the IPC lock and message waits look a few tens of
+ *   microseconds before they sleep (a reply, a release often comes that soon).
  *
  * Read when macOS boots: a change takes effect at the next boot.
  */
@@ -32,6 +34,7 @@ final class MacExperiments {
     static final String FAST_CF = "mac_plain_pacga";
     static final String SPOTLIGHT = "mac_spotlight";
     static final String PROFILE = "mac_profile";
+    static final String FAST_IPC = "mac_ipc_spin";
 
     private MacExperiments() { }
 

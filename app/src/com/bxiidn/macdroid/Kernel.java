@@ -96,6 +96,8 @@ final class Kernel {
                 cmd.add("--plain-pacga");
             if (MacExperiments.on(c, MacExperiments.PROFILE) && !extra.contains("--profile"))
                 cmd.add("--profile");
+            if (MacExperiments.on(c, MacExperiments.FAST_IPC) && !extra.contains("--ipc-spin"))
+                cmd.add("--ipc-spin");
         }
         java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
