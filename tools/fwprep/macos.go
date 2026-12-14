@@ -828,7 +828,7 @@ func macPruneStamp() string {
 		// "4": Spotlight.app's agent run at load and chronod kept; "3": its agent kept running too (its search in the menu bar), and the log
 		// says what became of it; a root
 		// pruned with Spotlight on before that is pruned again.
-		return macLaunchdPruneVersion + "spotlight 4\n"
+		return macLaunchdPruneVersion + "spotlight 5\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -960,7 +960,7 @@ func pruneMacLaunchd(root string) error {
 			if label == "com.apple.Spotlight" {
 				_, ral := job["RunAtLoad"]
 				_, ka := job["KeepAlive"]
-				spotlightAgent = fmt.Sprintf("kept (%s; its own RunAtLoad %v, KeepAlive %v)", key, ral, ka)
+				spotlightAgent = fmt.Sprintf("kept (%s; its own RunAtLoad %v, KeepAlive %v): %v", key, ral, ka, job)
 				if macSpotlight {
 					// It has no RunAtLoad of its own: whatever starts it on a Mac (the login, its
 					// hotkey, the menu bar's control) did not here, so it starts with the session.
