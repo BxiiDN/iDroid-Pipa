@@ -727,7 +727,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.knowledge-agent":                              true,
 	"com.apple.photoanalysisd":                               true,
 	"com.apple.mediaanalysisd":                               true,
-	"com.apple.photolibraryd":                                true,
 	"com.apple.askpermissiond":                               true,
 	"com.apple.AskPermissionUI":                              true,
 	"com.apple.assistant_cdmd":                               true,
@@ -781,7 +780,8 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-4\n"
+// "mac-5": photolibraryd no longer pruned (on demand: Photos could not open its library, 4103).
+const macLaunchdPruneVersion = "mac-5\n"
 
 // macSpotlight (fwprep job -spotlight, the app's Spotlight switch, off by default): Spotlight's
 // indexer and its services stay in the job cache. Off, they are pruned as they always were

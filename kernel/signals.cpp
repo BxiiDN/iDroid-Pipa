@@ -1435,6 +1435,21 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
     // Host frame chain, by ikernel's own symbols (or llvm-addr2line -e build/android/ikernel).
     log_host_frames(pc, uc->uc_mcontext.regs[29]);
+    // The guest's call it was in, if any: which, its arguments, and the guest's frames (a
+    // fault in the kernel is a call it did not expect, as FaceTime's and Calendar's were).
+    if (ThreadHost* cur = current_thread(); cur && cur->in_call) {
+      const auto& g = cur->in_call->uc_mcontext;
+      const long long call = static_cast<long long>(g.regs[16]);
+      const char* name = call < 0 ? trap::mach_name(static_cast<int>(-call))
+                         : call > 0 ? trap::bsd_name(static_cast<int>(call)) : "syscall";
+      logf("  in the call %s (%lld): x0 %#llx x1 %#llx x2 %#llx x3 %#llx x4 %#llx x5 %#llx; guest pc %#llx lr %#llx",
+           name ? name : "?", call, (unsigned long long)g.regs[0], (unsigned long long)g.regs[1],
+           (unsigned long long)g.regs[2], (unsigned long long)g.regs[3], (unsigned long long)g.regs[4],
+           (unsigned long long)g.regs[5], (unsigned long long)g.pc, (unsigned long long)g.regs[30]);
+      log_guest_frames(g.regs[29]);
+    } else if (!pc) {
+      logf("  not in a call (guest thread %d)", cur ? cur->host_tid : -1);
+    }
     if (si->si_code <= 0) {
       // Sent by kill(1): dump guest stacks of threads waiting in syscalls and recent kevents.
       for (auto& slot : g_live) {
