@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.idroid.panel">
+    package="com.bxiidn.macdroid">
     <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from git. -->
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
@@ -19,10 +19,13 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- The guide and the settings follow how the tablet is held, full screen (a portrait lock
+         made HyperOS show them letterboxed on the Xiaomi Pad 6 held landscape). -->
     <application
-        android:label="iDroid"
+        android:label="macDroid"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:resizeableActivity="true"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Panel">
@@ -47,19 +50,30 @@
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
-            android:screenOrientation="portrait" />
+            android:taskAffinity="com.bxiidn.macdroid.settings"
+            android:screenOrientation="unspecified" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:theme="@style/Theme.Idroid"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
-            android:authorities="dev.idroid.panel.logs"
+            android:authorities="com.bxiidn.macdroid.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- The "macOS" tile of the quick settings (Control Center, Edit and sort): opens macDroid. -->
+        <service
+            android:name=".MacTile"
+            android:exported="true"
+            android:label="macOS"
+            android:icon="@drawable/ic_tile_mac"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <service
             android:name=".DownloadService"
             android:exported="false"

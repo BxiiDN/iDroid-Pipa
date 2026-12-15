@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v13\n"
+const launchdPruneVersion = "p1-2-v14\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -28,8 +28,13 @@ const launchdPruneVersion = "p1-2-v13\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
+	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
+	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
+	// answer that never comes; locationd makes one on a queue its listener waits on, and
+	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
 	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -623,17 +628,29 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	spotlight := fl.Bool("spotlight", false, "macOS: keep Spotlight's indexer")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
+	macSpotlight = *spotlight
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
+	// login background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
-		return refreshMacCachePatches(*root)
+		if err := refreshMacCachePatches(*root); err != nil {
+			return err
+		}
+		if err := preferMacLoginJPEG(*root); err != nil {
+			return err
+		}
+		if err := ensureMacDockApps(*root); err != nil {
+			return err
+		}
+		return refreshMacLoginHint(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig

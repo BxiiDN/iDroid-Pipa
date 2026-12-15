@@ -54,5 +54,7 @@ void futex_wake_all(std::atomic<uint32_t>* word);
 // wake: the caller decides whether to re-enter or report it, as XNU's abortable waits do.
 bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns,
           bool* interrupted = nullptr);
+// --ipc-spin: lockers and waiters look a little longer before they sleep (shm.cpp).
+void set_ipc_spin(bool on);
 
 }  // namespace idroid::shm

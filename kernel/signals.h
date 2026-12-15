@@ -87,6 +87,18 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+
+// --profile (Settings: Profile for logs, off by default): every guest thread has a timer on its
+// own CPU time that sends it kProfSignal each 10 ms of it; the handler notes where the thread
+// is (guest code, a system call, or ikernel's own code) and every 2048 samples the process logs
+// where its time went. Only guest threads take the signal, as kDumpSignal; SA_RESTART.
+inline constexpr int kProfSignal = 62;  // a real-time signal no guest signal maps to
+void set_profile(bool on);
+bool profile_on();
+// The calling thread's timer (a new thread, or the one thread left after a fork, at exec).
+void profile_thread_start();
+// A new program (exec): its own counts, and the timer of the thread that runs it.
+void profile_exec();
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
@@ -136,9 +148,11 @@ void install_seccomp();
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
 // Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
 extern "C" void idroid_fast_svc_entry();
+// Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
+extern "C" int idroid_guest_store32(void* addr, uint32_t value);
 // Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).
 // Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired);
-extern "C" char idroid_guest_cas32_fault_lo[];
-extern "C" char idroid_guest_cas32_fault_hi[];
-extern "C" char idroid_guest_cas32_recover[];
+extern "C" char idroid_guest_word_fault_lo[];
+extern "C" char idroid_guest_word_fault_hi[];
+extern "C" char idroid_guest_word_recover[];

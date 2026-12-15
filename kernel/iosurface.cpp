@@ -462,8 +462,25 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       }
       Props p = *props;
       if (!layout(p)) {
-        create_failed("no layout", p, kIOReturnBadArgument);
-        return kIOReturnBadArgument;
+        // The sizes the creator gave do not hold its picture (a stride shorter than a row of
+        // the elements taken for its format, a size short of its rows). Refused, it asks again
+        // and again (on a device, tens of thousands of times, and the windows it was for never
+        // showed). Laid out here from its width, height and format alone; the creator reads the
+        // stride and size it got from the surface.
+        Props q = *props;
+        q.bytes_per_row = 0;
+        q.alloc_size = 0;
+        for (uint32_t i = 0; i < q.plane_count && i < 4; ++i) {
+          q.planes[i].bytes_per_row = 0;
+          q.planes[i].size = 0;
+          q.planes[i].offset = 0;
+        }
+        if (!layout(q)) {
+          create_failed("no layout", p, kIOReturnBadArgument);
+          return kIOReturnBadArgument;
+        }
+        create_failed("its own sizes do not hold it, laid out from its width, height and format", *props, 0, true);
+        p = q;
       }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.

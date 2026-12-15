@@ -7,7 +7,10 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <elf.h>
 #include <time.h>
+#include <cstdio>
 #include <cstdlib>
 #include <signal.h>
 #include <sys/auxv.h>
@@ -45,7 +48,37 @@ namespace {
 // Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
 // ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
 thread_local ThreadHost* g_tls_th = nullptr;
+bool g_profile;                          // --profile
+thread_local timer_t g_prof_timer;       // this thread's, while g_prof_timer_pid is this process
+thread_local pid_t g_prof_timer_pid = 0;
+
+void profile_thread_stop() {
+  if (g_prof_timer_pid && g_prof_timer_pid == getpid()) timer_delete(g_prof_timer);
+  g_prof_timer_pid = 0;
+}
 }  // namespace
+
+void set_profile(bool on) { g_profile = on; }
+bool profile_on() { return g_profile; }
+
+void profile_thread_start() {
+  if (!g_profile) return;
+  if (g_prof_timer_pid == getpid()) return;  // this thread's timer is running
+  sigevent sev{};
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = kProfSignal;
+  sev._sigev_un._tid = static_cast<pid_t>(gettid());  // sigev_notify_thread_id
+  timer_t t;
+  if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &t) != 0) return;
+  itimerspec every{};
+  every.it_interval.tv_nsec = every.it_value.tv_nsec = 10 * 1000 * 1000;
+  if (timer_settime(t, 0, &every, nullptr) != 0) {
+    timer_delete(t);
+    return;
+  }
+  g_prof_timer = t;
+  g_prof_timer_pid = getpid();
+}
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
@@ -66,7 +99,8 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
+      lsig == kProfSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -79,6 +113,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kProfSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -97,6 +132,7 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kProfSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -607,6 +643,7 @@ void thread_retire() {
   ThreadHost* th = current_thread();
   if (!th) return;
   dump_signal_mask(SIG_BLOCK);
+  profile_thread_stop();
   live_remove(th);
   RetiredHold h;
   if (g_nretired == kMaxRetired) {
@@ -676,6 +713,7 @@ ThreadHost* thread_prepare() {
   ss.ss_size = kSize - ThreadHost::kAltStackOffset;
   if (sigaltstack(&ss, nullptr) != 0) fatal("sigaltstack");
   dump_signal_mask(SIG_UNBLOCK);
+  profile_thread_start();
   if (th->host_tid == getpid()) {
     th->guest_sigmask = read_host_sigmask_darwin();
   } else {
@@ -699,11 +737,101 @@ ThreadHost* current_thread() {
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
 
+namespace {
+void describe_guest_pc(uint64_t pc, char* out, size_t cap);
+
+// ikernel's own function at a host address, from the symbol table of its executable (the
+// package carries it unstripped), for the host frames of a fault or a dump:
+// " (_ZN6idroid4proc11posix_spawnERNS_4trap3CtxEPKm+0x1c4)", or "" where none is found.
+// Read once (mapped, not copied), from the signal handler: system calls only.
+struct HostSymbols {
+  const uint8_t* file = nullptr;
+  size_t size = 0;
+  const Elf64_Sym* syms = nullptr;
+  size_t nsyms = 0;
+  const char* names = nullptr;
+  size_t names_size = 0;
+  uint64_t bias = 0;
+  bool tried = false;
+} g_host_symbols;
+
+void host_symbols_load() {
+  auto& h = g_host_symbols;
+  h.tried = true;
+  const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  struct stat st;
+  void* map = fstat(fd, &st) == 0 ? mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+  close(fd);
+  if (map == MAP_FAILED) return;
+  const auto* base = static_cast<const uint8_t*>(map);
+  const size_t size = static_cast<size_t>(st.st_size);
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
+  if (size < sizeof *eh || memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_shoff + eh->e_shnum * sizeof(Elf64_Shdr) > size ||
+      eh->e_phoff + eh->e_phnum * sizeof(Elf64_Phdr) > size)
+    return;
+  const auto* ph = reinterpret_cast<const Elf64_Phdr*>(base + eh->e_phoff);
+  for (int i = 0; i < eh->e_phnum; ++i)
+    if (ph[i].p_type == PT_PHDR) h.bias = getauxval(AT_PHDR) - ph[i].p_vaddr;
+  const auto* sh = reinterpret_cast<const Elf64_Shdr*>(base + eh->e_shoff);
+  for (int i = 0; i < eh->e_shnum; ++i) {
+    if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= eh->e_shnum) continue;
+    const Elf64_Shdr& str = sh[sh[i].sh_link];
+    if (sh[i].sh_offset + sh[i].sh_size > size || str.sh_offset + str.sh_size > size) return;
+    h.syms = reinterpret_cast<const Elf64_Sym*>(base + sh[i].sh_offset);
+    h.nsyms = sh[i].sh_size / sizeof(Elf64_Sym);
+    h.names = reinterpret_cast<const char*>(base + str.sh_offset);
+    h.names_size = str.sh_size;
+    h.file = base;
+    h.size = size;
+    return;
+  }
+}
+
+void describe_host_pc(uint64_t pc, char* out, size_t cap) {
+  out[0] = 0;
+  auto& h = g_host_symbols;
+  if (!h.tried) host_symbols_load();
+  if (!h.syms) return;
+  const uint64_t at = pc - h.bias;
+  const Elf64_Sym* best = nullptr;
+  for (size_t i = 0; i < h.nsyms; ++i) {
+    const Elf64_Sym& sym = h.syms[i];
+    if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC || sym.st_value > at || sym.st_name >= h.names_size) continue;
+    if (!best || sym.st_value > best->st_value) best = &sym;
+  }
+  if (!best || (best->st_size && at - best->st_value >= best->st_size + 4096)) return;
+  snprintf(out, cap, " (%s+%#llx)", h.names + best->st_name, (unsigned long long)(at - best->st_value));
+}
+
+// The host frames of a context in ikernel's own code, by its frame pointers.
+void log_host_frames(uint64_t pc, uint64_t fp) {
+  char where[256];
+  describe_host_pc(pc, where, sizeof where);
+  logf("  [t%d] host pc %#llx%s", static_cast<int>(gettid()), (unsigned long long)pc, where);
+  for (int i = 0; i < 16 && fp && !(fp & 7); ++i) {
+    uint64_t f[2];
+    iovec local = {f, sizeof f}, remote = {reinterpret_cast<void*>(fp), sizeof f};
+    if (process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) != sizeof f) break;
+    describe_host_pc(f[1], where, sizeof where);
+    logf("  [t%d] host frame %2d %#llx%s", static_cast<int>(gettid()), i, (unsigned long long)f[1], where);
+    if (f[0] <= fp) break;
+    fp = f[0];
+  }
+}
+}  // namespace
+
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    // Read as the guest's memory may not be there (a dump in the middle of an exec).
+    uint64_t f[2];
+    iovec local = {f, sizeof f}, remote = {reinterpret_cast<void*>(fp), sizeof f};
+    if (process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) != sizeof f) break;
+    uint64_t next = f[0], ret = f[1];
+    char where[160];
+    describe_guest_pc(ret & 0x0000007FFFFFFFFFull, where, sizeof where);
+    logf("  [t%d] frame %2d %#llx%s", static_cast<int>(gettid()), i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull), where);
     if (next <= fp) break;
     fp = next;
   }
@@ -787,6 +915,59 @@ void log_crash_messages() {
 
 namespace {
 
+// Which image of the shared cache holds a guest address, for the thread dump (kDumpSignal):
+// "libsystem_kernel.dylib+0x1234", or "" where none does (the program, dyld, a JIT region).
+// The images' list is read once per process; an image is the one of the highest address at or
+// below the address whose __TEXT covers it.
+struct CacheImage { uint64_t address, mod_time, inode; uint32_t path_offset, pad; };
+constexpr uint32_t kMaxImages = 8192;
+CacheImage g_images[kMaxImages];
+uint32_t g_nimages = 0;
+bool g_images_read = false;
+
+void describe_guest_pc(uint64_t pc, char* out, size_t cap) {
+  out[0] = 0;
+  const uint64_t base = loader::g_cache.base;
+  if (!base) return;
+  if (!g_images_read) {
+    g_images_read = true;
+    uint32_t images[2];  // imagesOffset, imagesCount
+    if (!read_guest(base + 0x1c0, images, sizeof images)) return;
+    const uint32_t n = std::min<uint32_t>(images[1], kMaxImages);
+    if (n && read_guest(base + images[0], g_images, n * sizeof(CacheImage))) g_nimages = n;
+  }
+  const CacheImage* best = nullptr;
+  for (uint32_t i = 0; i < g_nimages; ++i)
+    if (g_images[i].address <= pc && (!best || g_images[i].address > best->address)) best = &g_images[i];
+  if (!best) return;
+  uint32_t mh[8];  // mach_header_64
+  if (!read_guest(best->address, mh, sizeof mh) || mh[0] != 0xfeedfacf) return;
+  static uint8_t cmds[4096];  // one thread at a time dumps (dump_guest_threads)
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(best->address + sizeof mh, cmds, size)) return;
+  uint64_t text_size = 0;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72 && !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16)) {
+      memcpy(&text_size, cmds + at + 32, 8);  // vmsize
+      break;
+    }
+    at += len;
+  }
+  if (pc - best->address >= text_size) return;
+  char path[256];
+  read_guest_string(base + best->path_offset, path, sizeof path);
+  const char* name = strrchr(path, '/');
+  snprintf(out, cap, " (%s+%#llx)", name ? name + 1 : path, (unsigned long long)(pc - best->address));
+}
+
+}  // namespace
+
+namespace {
+
 // --probe: debugging breakpoints in guest code. A probe logs the registers when its
 // address is reached, up to its hit limit. The instruction is put back to run; a second
 // breakpoint on the next instruction re-arms the probe (not after a branch: one hit).
@@ -855,6 +1036,15 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+  {
+    // Where it stopped, by image, and the instruction (what the processor did not take, for
+    // an illegal one: the feature isa_compat would have to do in software).
+    char where[160];
+    describe_guest_pc(m.pc, where, sizeof where);
+    uint32_t insn = 0;
+    const bool read = read_guest(m.pc, &insn, sizeof insn);
+    logf("  at%s insn %s%08x", where[0] ? where : " (no image)", read ? "" : "unreadable ", insn);
+  }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
@@ -891,6 +1081,217 @@ bool emulate_sysreg(ucontext_t* uc) {
   return true;
 }
 
+// ---- --profile ----------------------------------------------------------------------------
+// A sample is a place: guest code (its 64-byte line), a system call (by its number) or
+// ikernel's own code (its 64-byte line). The table is approximate (space-saving, as
+// isa_compat's busiest sites): a race costs a count.
+constexpr int kProfSlots = 512;
+constexpr uint32_t kProfEvery = 2048;  // samples between reports (about 20 s of CPU)
+enum ProfKind : uint64_t { kProfGuest = 1, kProfCall = 2, kProfHost = 3, kProfOutside = 4, kProfInCall = 5, kProfInCallFrom = 6 };
+struct ProfSlot { std::atomic<uint64_t> key; std::atomic<uint32_t> hits; };
+ProfSlot g_prof[kProfSlots];
+std::atomic<uint32_t> g_prof_samples{0};
+std::atomic<uint32_t> g_prof_kind[5];
+std::atomic<bool> g_prof_logging{false};
+// Guest samples by cache image (its index in the cache's own list), and outside the cache by
+// 16 MiB region: where the guest's time goes, however spread over each image's code.
+std::atomic<uint32_t> g_prof_image[kMaxImages];
+uint64_t g_prof_starts[kMaxImages];  // the images' addresses, sorted
+uint16_t g_prof_index[kMaxImages];   // their indexes in the cache's list
+uint32_t g_prof_nstarts = 0;
+std::atomic<int> g_prof_images_state{0};  // 0 not read, 1 being read, 2 read
+uint64_t g_prof_cache_lo, g_prof_cache_hi;
+CacheImage g_prof_list[kMaxImages];  // the cache's own list, for the images' paths
+uint32_t g_prof_nlist = 0;
+
+void prof_read_images() {
+  int expect = 0;
+  if (!g_prof_images_state.compare_exchange_strong(expect, 1)) return;
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2];
+  uint32_t n = 0;
+  CacheImage* list = g_prof_list;
+  if (base && read_guest(base + 0x1c0, images, sizeof images)) {
+    n = std::min<uint32_t>(images[1], kMaxImages);
+    if (!n || !read_guest(base + images[0], list, n * sizeof(CacheImage))) n = 0;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    g_prof_starts[i] = list[i].address;
+    g_prof_index[i] = static_cast<uint16_t>(i);
+  }
+  // Insertion sort, by address (the list is nearly sorted already).
+  for (uint32_t i = 1; i < n; ++i) {
+    const uint64_t a = g_prof_starts[i];
+    const uint16_t x = g_prof_index[i];
+    uint32_t j = i;
+    for (; j > 0 && g_prof_starts[j - 1] > a; --j) {
+      g_prof_starts[j] = g_prof_starts[j - 1];
+      g_prof_index[j] = g_prof_index[j - 1];
+    }
+    g_prof_starts[j] = a;
+    g_prof_index[j] = x;
+  }
+  g_prof_nstarts = n;
+  g_prof_nlist = n;
+  g_prof_cache_lo = base;
+  g_prof_cache_hi = base + loader::g_cache.size;
+  g_prof_images_state.store(2);
+}
+
+// The cache image a guest pc is in (by the list), or -1 (outside the cache).
+int prof_image_of(uint64_t pc) {
+  if (g_prof_images_state.load(std::memory_order_acquire) != 2) return -1;
+  if (pc < g_prof_cache_lo || pc >= g_prof_cache_hi || !g_prof_nstarts || pc < g_prof_starts[0]) return -1;
+  uint32_t lo = 0, hi = g_prof_nstarts;
+  while (hi - lo > 1) {
+    const uint32_t mid = (lo + hi) / 2;
+    if (g_prof_starts[mid] <= pc) lo = mid;
+    else hi = mid;
+  }
+  return g_prof_index[lo];
+}
+
+void prof_note(uint64_t key) {
+  uint64_t h = key * 0x9E3779B97F4A7C15ull;
+  ProfSlot* least = nullptr;
+  uint32_t least_hits = ~0u;
+  for (int probe = 0; probe < 8; ++probe) {
+    ProfSlot& e = g_prof[(h >> 55) % kProfSlots];
+    uint64_t cur = e.key.load(std::memory_order_relaxed);
+    if (cur == key) {
+      e.hits.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    if (cur == 0 && e.key.compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
+      e.hits.store(1, std::memory_order_relaxed);
+      return;
+    }
+    const uint32_t hits = e.hits.load(std::memory_order_relaxed);
+    if (hits < least_hits) {
+      least_hits = hits;
+      least = &e;
+    }
+    h += 0x632BE59BD9B4E019ull;
+  }
+  if (!least) return;
+  least->key.store(key, std::memory_order_relaxed);
+  least->hits.store(least_hits + 1, std::memory_order_relaxed);
+}
+
+// The report: the shares of guest code, calls and ikernel, then the places most sampled.
+void prof_report(uint32_t samples) {
+  const char* exe = strrchr(g_exe_path, '/');
+  const uint32_t g = g_prof_kind[kProfGuest].exchange(0), c = g_prof_kind[kProfCall].exchange(0),
+                 k = g_prof_kind[kProfHost].exchange(0);
+  const uint32_t all = g + c + k ? g + c + k : 1;
+  logf("ikernel: profile (%s, %u samples of 10 ms CPU): guest code %u%%, in system calls %u%%, ikernel %u%%",
+       exe ? exe + 1 : g_exe_path, samples, g * 100 / all, c * 100 / all, k * 100 / all);
+  // The images, busiest first.
+  for (int n = 0; n < 10 && g_prof_images_state.load() == 2; ++n) {
+    int top = -1;
+    uint32_t most = 0;
+    for (uint32_t i = 0; i < g_prof_nstarts; ++i) {
+      const uint32_t hits = g_prof_image[i].load(std::memory_order_relaxed);
+      if (hits > most) {
+        most = hits;
+        top = static_cast<int>(i);
+      }
+    }
+    if (top < 0) break;
+    g_prof_image[top].store(0, std::memory_order_relaxed);
+    char path[256] = "";
+    if (static_cast<uint32_t>(top) < g_prof_nlist)
+      read_guest_string(loader::g_cache.base + g_prof_list[top].path_offset, path, sizeof path);
+    const char* name = strrchr(path, '/');
+    logf("  profile image %2d: %u%% %s", n + 1, most * 100 / all, name ? name + 1 : path);
+  }
+  for (auto& h : g_prof_image) h.store(0, std::memory_order_relaxed);
+  for (int n = 0; n < 20; ++n) {
+    int top = -1;
+    uint32_t most = 0;
+    for (int i = 0; i < kProfSlots; ++i) {
+      const uint32_t hits = g_prof[i].hits.load(std::memory_order_relaxed);
+      if (hits > most) {
+        most = hits;
+        top = i;
+      }
+    }
+    if (top < 0) break;
+    const uint64_t key = g_prof[top].key.load(std::memory_order_relaxed);
+    g_prof[top].hits.store(0, std::memory_order_relaxed);
+    const uint64_t kind = key >> 60, at = key & ((1ull << 60) - 1);
+    char where[256] = "";
+    if (kind == kProfGuest) {
+      describe_guest_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% guest %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfInCall) {
+      describe_host_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% in a call, ikernel at %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfInCallFrom) {
+      describe_host_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% in a call, from ikernel %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    } else if (kind == kProfOutside) {
+      logf("  profile %2d: %u%% guest outside the cache, %#llx..+16 MiB", n + 1, most * 100 / all,
+           (unsigned long long)at);
+    } else if (kind == kProfCall) {
+      const long long call = static_cast<long long>(at) - 0x10000;
+      const char* name = call < 0 ? trap::mach_name(static_cast<int>(-call))
+                         : call > 0 ? trap::bsd_name(static_cast<int>(call)) : "syscall";
+      logf("  profile %2d: %u%% in the call %s (%lld)", n + 1, most * 100 / all, name ? name : "?", call);
+    } else {
+      describe_host_pc(at, where, sizeof where);
+      logf("  profile %2d: %u%% ikernel %#llx%s", n + 1, most * 100 / all, (unsigned long long)at, where);
+    }
+  }
+  for (ProfSlot& e : g_prof) {
+    e.key.store(0, std::memory_order_relaxed);
+    e.hits.store(0, std::memory_order_relaxed);
+  }
+}
+
+void profile_clear() {
+  for (ProfSlot& e : g_prof) {
+    e.key.store(0, std::memory_order_relaxed);
+    e.hits.store(0, std::memory_order_relaxed);
+  }
+  for (auto& k : g_prof_kind) k.store(0, std::memory_order_relaxed);
+  for (auto& h : g_prof_image) h.store(0, std::memory_order_relaxed);
+  g_prof_images_state.store(0);
+  g_prof_samples.store(0, std::memory_order_relaxed);
+}
+
+void profile_sample(ucontext_t* uc) {
+  const int saved = errno;
+  const uint64_t pc = uc->uc_mcontext.pc;
+  ThreadHost* th = current_thread();
+  uint64_t key;
+  if (vm::in_guest(pc)) {
+    key = kProfGuest << 60 | (pc & ~0x3Full);
+    if (g_prof_images_state.load(std::memory_order_relaxed) == 0) prof_read_images();
+    const int image = prof_image_of(pc);
+    if (image >= 0) g_prof_image[image].fetch_add(1, std::memory_order_relaxed);
+    else prof_note(kProfOutside << 60 | (pc & ~0xFFFFFFull));
+  } else if (th && th->in_call) {
+    const long long call = static_cast<long long>(th->in_call->uc_mcontext.regs[16]);
+    key = kProfCall << 60 | static_cast<uint64_t>((call + 0x10000) & 0xFFFFF);
+    // And where in ikernel the call is (the host pc: ikernel's code, or a Linux call's stub).
+    prof_note(kProfInCall << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1)));
+    // In a libc stub (syscall, read, sendmsg...): who called it, from lr (the stubs are leaves).
+    const uint64_t lr = uc->uc_mcontext.regs[30];
+    if (lr && !vm::in_guest(lr)) prof_note(kProfInCallFrom << 60 | ((lr & ~0x3Full) & ((1ull << 60) - 1)));
+  } else {
+    key = kProfHost << 60 | ((pc & ~0x3Full) & ((1ull << 60) - 1));
+  }
+  g_prof_kind[key >> 60].fetch_add(1, std::memory_order_relaxed);
+  prof_note(key);
+  const uint32_t n = g_prof_samples.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n % kProfEvery == 0 && !g_prof_logging.exchange(true)) {
+    prof_report(kProfEvery);
+    g_prof_logging.store(false);
+  }
+  errno = saved;
+}
+
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
@@ -921,11 +1322,23 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
     auto& m = g->uc_mcontext;
-    logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
-         g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
-         (unsigned long long)m.regs[30], (long long)m.regs[16], (unsigned long long)m.regs[0],
-         (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
+    // In a call: which one, by x16 as the trap took it (a Mach trap below 0, a BSD call above).
+    const long long call = static_cast<long long>(m.regs[16]);
+    const char* call_name = g == uc ? nullptr
+                            : call < 0 ? trap::mach_name(static_cast<int>(-call))
+                            : call > 0 ? trap::bsd_name(static_cast<int>(call)) : "syscall";
+    char at_pc[160], at_lr[160];
+    describe_guest_pc(m.pc, at_pc, sizeof at_pc);
+    describe_guest_pc(m.regs[30], at_lr, sizeof at_lr);
+    logf("ikernel: thread %d (%s pid %d): %s%s%s pc %#llx%s lr %#llx%s x16 %lld x0 %#llx x1 %#llx x2 %#llx x3 %#llx x4 %#llx", self,
+         g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call",
+         call_name ? " " : "", call_name ? call_name : "", (unsigned long long)m.pc, at_pc,
+         (unsigned long long)m.regs[30], at_lr, call, (unsigned long long)m.regs[0],
+         (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+         (unsigned long long)m.regs[4]);
     log_guest_frames(m.regs[29]);
+    // In a call: where ikernel itself is in it (what a call that does not return waits on).
+    if (g != uc) log_host_frames(uc->uc_mcontext.pc, uc->uc_mcontext.regs[29]);
   }
   errno = saved;
 }
@@ -950,6 +1363,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   uint64_t pc = uc->uc_mcontext.pc;
   if (sig == kDumpSignal) {
     dump_guest_threads(si, uc);
+    return;
+  }
+  if (sig == kProfSignal) {
+    profile_sample(uc);
     return;
   }
   if (sig == kSuspendSignal) {
@@ -1002,14 +1419,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
   if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
-      pc != reinterpret_cast<uint64_t>(si->si_addr) &&
-      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  if (sig == SIGSEGV &&
+      memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault accessing a guest word in store32 or cas32 returns -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
-      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
-      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
-    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
   if (!vm::in_guest(pc)) {
@@ -1017,14 +1433,38 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
          (unsigned long long)uc->uc_mcontext.regs[30],
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
-    // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
-    uint64_t fp = uc->uc_mcontext.regs[29];
-    for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {
-      uint64_t f[2];
-      memcpy(f, reinterpret_cast<void*>(fp), 16);
-      logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
-      if (f[0] <= fp) break;
-      fp = f[0];
+    // Host frame chain, by ikernel's own symbols (or llvm-addr2line -e build/android/ikernel).
+    log_host_frames(pc, uc->uc_mcontext.regs[29]);
+    // The guest's call it was in, if any: which, its arguments, and the guest's frames (a
+    // fault in the kernel is a call it did not expect, as FaceTime's and Calendar's were).
+    if (ThreadHost* cur = current_thread(); cur && cur->in_call) {
+      const auto& g = cur->in_call->uc_mcontext;
+      const long long call = static_cast<long long>(g.regs[16]);
+      const char* name = call < 0 ? trap::mach_name(static_cast<int>(-call))
+                         : call > 0 ? trap::bsd_name(static_cast<int>(call)) : "syscall";
+      logf("  in the call %s (%lld): x0 %#llx x1 %#llx x2 %#llx x3 %#llx x4 %#llx x5 %#llx; guest pc %#llx lr %#llx",
+           name ? name : "?", call, (unsigned long long)g.regs[0], (unsigned long long)g.regs[1],
+           (unsigned long long)g.regs[2], (unsigned long long)g.regs[3], (unsigned long long)g.regs[4],
+           (unsigned long long)g.regs[5], (unsigned long long)g.pc, (unsigned long long)g.regs[30]);
+      log_guest_frames(g.regs[29]);
+    } else if (!pc) {
+      // A guest thread's jump to 0 (Calendar's): its registers and frames, to find who
+      // branched there or what gave the thread no entry.
+      const auto& g = uc->uc_mcontext;
+      logf("  not in a call (guest thread %d): sp %#llx fp %#llx x0 %#llx x1 %#llx x2 %#llx x3 %#llx "
+           "x8 %#llx x16 %#llx x17 %#llx x19 %#llx x20 %#llx",
+           cur ? cur->host_tid : -1, (unsigned long long)g.sp, (unsigned long long)g.regs[29],
+           (unsigned long long)g.regs[0], (unsigned long long)g.regs[1], (unsigned long long)g.regs[2],
+           (unsigned long long)g.regs[3], (unsigned long long)g.regs[8], (unsigned long long)g.regs[16],
+           (unsigned long long)g.regs[17], (unsigned long long)g.regs[19], (unsigned long long)g.regs[20]);
+      char where[256];
+      for (int r : {0, 1, 2, 3, 8, 16, 17, 19, 20}) {
+        if (!vm::in_guest(g.regs[r])) continue;
+        where[0] = 0;
+        describe_guest_pc(g.regs[r], where, sizeof where);
+        if (where[0]) logf("    x%d%s", r, where);
+      }
+      if (vm::in_guest(g.regs[29])) log_guest_frames(g.regs[29]);
     }
     if (si->si_code <= 0) {
       // Sent by kill(1): dump guest stacks of threads waiting in syscalls and recent kevents.
@@ -1122,6 +1562,7 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  if (sigaction(kProfSignal, &sa, nullptr) != 0) fatal("sigaction %d", kProfSignal);
   dump_signal_mask(SIG_BLOCK);
 }
 
@@ -1444,6 +1885,12 @@ void install_seccomp() {
   // TSYNC: every thread of the process gets the filter.
   if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0)
     fatal("seccomp: %s", strerror(errno));
+}
+
+void profile_exec() {
+  if (!g_profile) return;
+  profile_clear();
+  profile_thread_start();
 }
 
 }  // namespace idroid

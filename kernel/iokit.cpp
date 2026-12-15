@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <atomic>
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+bool g_touch_direct = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -1229,6 +1231,53 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+// Profile for logs: the compositor's frames, every 2 s of them their rate and the longest gap
+// between two, with this process's calls to the GPU's host over the same time (how long the
+// GPU's answers take, against how long a frame may).
+// And for each swap shown: how long it stood in the queue before this thread took it, and how
+// long this thread then waited for the GPU to finish its picture (the swap's wait events).
+std::atomic<uint64_t> g_swap_queued_ns{0}, g_swap_queued_max{0}, g_swap_gpu_ns{0}, g_swap_gpu_max{0},
+    g_swap_count{0};
+void note_swap_waits(uint64_t queued, uint64_t gpu) {
+  g_swap_count.fetch_add(1, std::memory_order_relaxed);
+  g_swap_queued_ns.fetch_add(queued, std::memory_order_relaxed);
+  g_swap_gpu_ns.fetch_add(gpu, std::memory_order_relaxed);
+  if (queued > g_swap_queued_max.load(std::memory_order_relaxed)) g_swap_queued_max.store(queued);
+  if (gpu > g_swap_gpu_max.load(std::memory_order_relaxed)) g_swap_gpu_max.store(gpu);
+}
+
+void note_frame() {
+  static uint64_t window_start = 0, last = 0, longest = 0, frames = 0;
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  if (!window_start) window_start = now;
+  if (last && now - last > longest) longest = now - last;
+  last = now;
+  ++frames;
+  if (now - window_start < 2000000000ull) return;
+  uint64_t calls, total, max;
+  uint32_t op, selector;
+  gpu::take_call_stats(&calls, &total, &max, &op, &selector);
+  const double secs = static_cast<double>(now - window_start) / 1e9;
+  logf("ikernel: frames: %.1f a second over %.1f s, longest gap %.0f ms; GPU calls %llu, %.2f ms each on "
+       "average, longest %.1f ms (op %u, selector %u)",
+       static_cast<double>(frames) / secs, secs, static_cast<double>(longest) / 1e6, (unsigned long long)calls,
+       calls ? static_cast<double>(total) / 1e6 / static_cast<double>(calls) : 0.0, static_cast<double>(max) / 1e6,
+       op, selector);
+  const uint64_t swaps = g_swap_count.exchange(0);
+  if (swaps)
+    logf("ikernel: frames: each swap waited %.1f ms on average for the GPU's picture (longest %.1f), "
+         "%.1f ms in the queue before (longest %.1f)",
+         static_cast<double>(g_swap_gpu_ns.exchange(0)) / 1e6 / static_cast<double>(swaps),
+         static_cast<double>(g_swap_gpu_max.exchange(0)) / 1e6,
+         static_cast<double>(g_swap_queued_ns.exchange(0)) / 1e6 / static_cast<double>(swaps),
+         static_cast<double>(g_swap_queued_max.exchange(0)) / 1e6);
+  window_start = now;
+  frames = 0;
+  longest = 0;
+}
+
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
@@ -1272,6 +1321,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
+  if (profile_on()) note_frame();
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
@@ -1371,10 +1421,12 @@ void* show_swaps(void*) {
       continue;
     }
     const uint64_t taken_ms = frames_now_ms();
+    const uint64_t wait_from = profile_on() ? frames_now_ns() : 0;
     for (const SwapEvent& e : swap.waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+    if (wait_from) note_swap_waits(wait_from - swap.queued_ns, frames_now_ns() - wait_from);
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
@@ -1488,6 +1540,11 @@ struct HidService {
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
+  uint32_t pointer_buttons = 0;
+  // A reader that missed its wake-up: the queue's head when it was last woken, and when.
+  uint32_t woken_head = 0;
+  uint64_t woken_ns = 0;
+  uint32_t full_told = 0, kicks = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1498,8 +1555,17 @@ struct {
   bool moved, two_finger, dragging;
   int source;
   float start_x, start_y, last_x[2], last_y[2];
-  uint64_t last_tap_ns;
+  uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
+// Direct touch (--touch-mode direct): the pointer where the finger is. A press waits until the
+// finger travels or lifts, so that a second finger can still make it a scroll or a right click.
+struct {
+  bool down[2];
+  bool two_finger, scrolled, pressed, in_range;
+  int source;
+  float start_x, start_y, x, y, last_y[2];
+  uint32_t buttons;  // the buttons last reported
+} g_direct{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1571,8 +1637,28 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
+// A full queue: its reader is not taking events (the log says so, a few times), and is woken
+// again in case it missed the word.
+void hid_full(HidService& d, uint32_t head, uint32_t tail) {
+  if (d.full_told++ < 4)
+    logf("ikernel: HID queue of usage %#x/%#x full (head %u, tail %u): an event is lost", d.usage_page, d.usage,
+         head, tail);
+  const uint64_t now = now_ns();
+  if (now - d.woken_ns > 250000000ull) {
+    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
+    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    d.woken_head = head;
+    d.woken_ns = now;
+  }
+}
+
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
+  if (!d.queue || !d.notify_port) {
+    static int told;
+    if (told++ < 8) logf("ikernel: HID event of %u bytes for usage %#x/%#x lost: %s", size, d.usage_page, d.usage,
+                         d.queue ? "no notification port" : "no queue mapped");
+    return;
+  }
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
@@ -1588,20 +1674,39 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
       memcpy(entries + 4, data, size);
       new_tail = entry;
     } else {
-      return;  // full: the event is lost
+      hid_full(d, head, tail);  // full: the event is lost
+      return;
     }
   } else if (head - tail > entry) {
     memcpy(entries + tail, &size, 4);
     memcpy(entries + tail + 4, data, size);
     new_tail = tail + entry;
   } else {
+    hid_full(d, head, tail);
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
+  head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
+  const uint64_t now = now_ns();
+  bool wake = tail == head;  // it was empty: the reader drained it and waits for word
+  if (!wake && head == d.woken_head && now - d.woken_ns > 250000000ull) {
+    // Not empty, and its reader has taken nothing since it was last woken a quarter of a
+    // second ago: that wake-up went astray (or came before the reader listened). Again.
+    wake = true;
+    if (d.kicks++ < 6)
+      logf("ikernel: HID queue of usage %#x/%#x not read for %llu ms (head %u, tail %u): waking its reader again",
+           d.usage_page, d.usage, (unsigned long long)((now - d.woken_ns) / 1000000), head, tail);
+  }
+  if (wake) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    const uint64_t r = ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    d.woken_head = head;
+    d.woken_ns = now;
+    static int failed;
+    if (r && failed++ < 8)
+      logf("ikernel: HID queue of usage %#x/%#x: waking its reader at port %#x failed: %#llx", d.usage_page,
+           d.usage, d.notify_port, (unsigned long long)r);
   }
 }
 
@@ -1637,6 +1742,16 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
   uint32_t button_mask, pad;
 };
 static_assert(sizeof(HidPointerEventData) == 48);
+
+// IOHIDEventCreateButtonEvent serialized by IOHIDEventCreateData on macOS 26B131.
+struct HidButtonEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t mask, pressure;
+  uint8_t number, clicks, pad[2];
+  uint32_t state;
+};
+static_assert(sizeof(HidButtonEventData) == 32);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -1950,6 +2065,8 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   struct {
     HidEventHeader h;
     HidPointerEventData e;
+    HidEventHeader child;
+    HidButtonEventData button;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
@@ -1962,11 +2079,171 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   q.e.y = dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
+  uint32_t changed = d.pointer_buttons ^ button_mask;
+  d.pointer_buttons = button_mask;
+  if (!changed) {
+    hid_enqueue(d, &q, sizeof q.h + sizeof q.e);
+    return;
+  }
+  // IOHIDEvent::relativePointerEvent reports the transition as a child.
+  // The trackpad presses or releases one button at a time.
+  q.h.event_count = 2;
+  q.child = q.h;
+  q.child.options = kHidOptAbsolute;
+  q.button.size = sizeof q.button;
+  q.button.type = 2;
+  q.button.options = kHidOptAbsolute;
+  q.button.depth = 1;
+  q.button.mask = button_mask;
+  q.button.number = changed == 1 ? 1 : 2;
+  q.button.clicks = 1;
+  q.button.state = button_mask != 0;
+  q.button.pressure = q.button.state << 16;
   hid_enqueue(d, &q, sizeof q);
+}
+
+// An absolute pointing device's report (IOHIDFamily makes one of a tablet's or a virtual
+// machine's absolute mouse: a digitizer event of a puck, its position 0..1 across the screen,
+// its buttons, in range while it is over the surface). x and y are already turned (rotate).
+void puck_from_host(HidService& d, float x, float y, uint32_t buttons, bool in_range, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidDigitizerEventData e;
+  } __attribute__((packed)) q{};
+  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4 };  // kIOHIDDigitizerEvent*
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17;
+  constexpr uint32_t kDigitizer = 11, kPuck = 1;
+  const bool touch = (buttons & 1) != 0;
+  uint32_t change = kPosition;
+  if (in_range != g_direct.in_range) change |= kRange;
+  if (touch != ((g_direct.buttons & 1) != 0)) change |= kTouch;
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = kDigitizer;
+  q.e.options = q.h.options;
+  q.e.x = x < 0 ? 0 : x > 1 ? 1 : x;
+  q.e.y = y < 0 ? 0 : y > 1 ? 1 : y;
+  q.e.transducer_type = kPuck;
+  q.e.identity = 1;
+  q.e.event_mask = change;
+  q.e.button_mask = buttons;
+  q.e.tip_pressure = touch ? 1.0 : 0.0;
+  hid_enqueue(d, &q, sizeof q);
+  g_direct.in_range = in_range;
+  g_direct.buttons = buttons;
+}
+
+// A finger's position on the glass as a position on macOS's screen (--touch-rotate).
+void direct_point(float x, float y, float* out_x, float* out_y) {
+  x = x < 0 ? 0 : x > 1 ? 1 : x;
+  y = y < 0 ? 0 : y > 1 ? 1 : y;
+  if (g_touch_rotate == 90) { *out_x = 1 - y; *out_y = x; }
+  else if (g_touch_rotate == 180) { *out_x = 1 - x; *out_y = 1 - y; }
+  else if (g_touch_rotate == 270) { *out_x = y; *out_y = 1 - x; }
+  else { *out_x = x; *out_y = y; }
+}
+
+// Direct touch: one finger points and clicks where it touches (a tap clicks, a touch that
+// travels drags with the left button), two fingers scroll, and two fingers that lift without
+// scrolling right-click. Lock held.
+void direct_from_host(HidService& p, const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kDisconnected) {
+    if ((g_direct.down[0] || g_direct.down[1]) && g_direct.source == in.source) {
+      puck_from_host(p, g_direct.x, g_direct.y, 0, false, in.time_ns);
+      g_direct.down[0] = g_direct.down[1] = g_direct.pressed = g_direct.two_finger = false;
+    }
+    return;
+  }
+  if (in.a > 1) return;
+  const uint32_t fi = in.a;
+  float x, y;
+  direct_point(in.x, in.y, &x, &y);
+  // 8 points of the panel before a touch is a drag rather than a tap.
+  const float slop_x = 8.0f / static_cast<float>(kPanelWidth), slop_y = 8.0f / static_cast<float>(kPanelHeight);
+  if (in.b == 0) {  // finger down
+    if (!g_direct.down[0] && !g_direct.down[1]) {
+      g_direct.source = in.source;
+      g_direct.two_finger = g_direct.scrolled = g_direct.pressed = false;
+      g_direct.start_x = g_direct.x = x;
+      g_direct.start_y = g_direct.y = y;
+      puck_from_host(p, x, y, 0, true, in.time_ns);  // the pointer comes to the finger
+    } else if (g_direct.source != in.source) {
+      return;
+    } else if (!g_direct.pressed) {
+      g_direct.two_finger = true;
+    }
+    g_direct.down[fi] = true;
+    g_direct.last_y[fi] = in.y;
+  } else if (!g_direct.down[fi] || g_direct.source != in.source) {
+    return;
+  } else if (in.b == 1) {  // finger move
+    if (g_direct.two_finger) {
+      if (fi == 0) {
+        const double dy = static_cast<double>(in.y - g_direct.last_y[0]) * kPanelHeight;
+        if (std::abs(dy) > 0.5) {
+          g_direct.scrolled = true;
+          wheel_from_host(p, static_cast<float>(dy * 0.12));
+        }
+      }
+      g_direct.last_y[fi] = in.y;
+      return;
+    }
+    if (fi != 0 && g_direct.down[0]) return;  // the first finger leads
+    g_direct.x = x;
+    g_direct.y = y;
+    if (!g_direct.pressed && (std::abs(x - g_direct.start_x) > slop_x || std::abs(y - g_direct.start_y) > slop_y)) {
+      g_direct.pressed = true;  // a drag: press where the finger came down, then follow it
+      puck_from_host(p, g_direct.start_x, g_direct.start_y, 1, true, in.time_ns);
+    }
+    puck_from_host(p, x, y, g_direct.pressed ? 1 : 0, true, in.time_ns);
+  } else {  // finger up / cancel
+    g_direct.down[fi] = false;
+    if (g_direct.down[0] || g_direct.down[1]) return;
+    const bool cancelled = in.b != 2;
+    if (g_direct.pressed) {
+      puck_from_host(p, g_direct.x, g_direct.y, 0, true, in.time_ns);
+    } else if (!cancelled && g_direct.two_finger && !g_direct.scrolled) {
+      puck_from_host(p, g_direct.start_x, g_direct.start_y, 2, true, in.time_ns);  // right click
+      puck_from_host(p, g_direct.start_x, g_direct.start_y, 0, true, in.time_ns);
+    } else if (!cancelled && !g_direct.two_finger) {
+      puck_from_host(p, g_direct.x, g_direct.y, 1, true, in.time_ns);  // a tap: a click
+      puck_from_host(p, g_direct.x, g_direct.y, 0, true, in.time_ns);
+    }
+    g_direct.pressed = g_direct.two_finger = false;
+  }
+}
+
+// What became of the host's touches, in the log: the first ones and then one in 400, with the
+// service they are for and whether its client has a queue and a port. Lock held.
+void note_touch(const hostlink::Input& in) {
+  static uint32_t seen, keys;
+  if (in.kind == hostlink::Input::kKey && keys++ < 12) {
+    const HidService* k = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
+    logf("ikernel: key %#x %s -> %s (head %u, tail %u), port %u", in.a, in.b ? "down" : "up", k ? "keyboard" : "no service",
+         k && k->queue ? __atomic_load_n(&k->queue[1], __ATOMIC_ACQUIRE) : 0,
+         k && k->queue ? __atomic_load_n(&k->queue[2], __ATOMIC_ACQUIRE) : 0, k ? k->notify_port : 0);
+  }
+  if (in.kind != hostlink::Input::kTouch) return;
+  ++seen;
+  if (seen > 24 && seen % 400) return;
+  const HidService* t = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+  const HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+  const HidService* d = t ? t : p;
+  const uint32_t head = d && d->queue ? __atomic_load_n(&d->queue[1], __ATOMIC_ACQUIRE) : 0;
+  const uint32_t tail = d && d->queue ? __atomic_load_n(&d->queue[2], __ATOMIC_ACQUIRE) : 0;
+  logf("ikernel: touch %u (host pid %d): finger %u phase %u at %.3f,%.3f -> %s, queue %s (head %u, tail %u), port %u, "
+       "mode %s, %zu services",
+       seen, static_cast<int>(getpid()), in.a, in.b, in.x, in.y, t ? "touch screen" : p ? "pointer" : "no service",
+       d && d->queue ? "mapped" : "none", head, tail, d ? d->notify_port : 0, g_touch_direct ? "direct" : "trackpad",
+       g_hid.size());
 }
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  note_touch(in);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       if (in.kind == hostlink::Input::kDisconnected) {
@@ -1986,11 +2263,15 @@ void input_from_host(const hostlink::Input& in) {
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
-      // tap-and-drag, two-finger right-click, and two-finger scroll.
+      // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
+      if (g_touch_direct) {
+        direct_from_host(*p, in);
+        return;
+      }
       if (in.kind == hostlink::Input::kDisconnected) {
-        if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
+        if (g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_trackpad.down[0] = g_trackpad.down[1] = g_trackpad.dragging = false;
+          g_trackpad = {};
         }
         return;
       }
@@ -2004,11 +2285,12 @@ void input_from_host(const hostlink::Input& in) {
         else if (g_touch_rotate == 270) { *out_dx = raw_dy; *out_dy = -raw_dx; }
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
+      const uint64_t when = in.time_ns ? in.time_ns : now_ns();
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          uint64_t now_ns = in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0);
-          bool drag = (fi == 0 && g_trackpad.last_tap_ns && now_ns > g_trackpad.last_tap_ns &&
-                       now_ns - g_trackpad.last_tap_ns < 300'000'000ULL);
+          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
@@ -2040,7 +2322,16 @@ void input_from_host(const hostlink::Input& in) {
         if (fi == 0) {
           const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
           const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
+          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+            // A title bar can consume tap-and-drag as a double click. Start a
+            // single press only when a stationary hold turns into motion.
+            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
+                when - g_trackpad.down_ns >= 350'000'000ULL) {
+              pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+              g_trackpad.dragging = true;
+            }
+            g_trackpad.moved = true;
+          }
         }
         if (g_trackpad.two_finger) {
           if (fi == 0 && std::abs(dy) > 0.5) {
@@ -2062,7 +2353,7 @@ void input_from_host(const hostlink::Input& in) {
             const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
             pointer_from_host(*p, 0.0, 0.0, btn, in.time_ns);
             pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : (in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0));
+            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
           } else {
             g_trackpad.last_tap_ns = 0;
           }
@@ -2071,8 +2362,15 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
-    g_ringer_on = in.b != 0;
-    if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone)) enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    // Only emit a HID transition when the switch actually moves: PanelLink sends the
+    // current ringer position on every reconnect (such as reopening the app), and
+    // re-enqueuing an unchanged position injects a spurious ringer event into iOS (#1103).
+    const bool ring = in.b != 0;
+    if (ring != g_ringer_on) {
+      g_ringer_on = ring;
+      if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone))
+        enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
     HidService* d = (page == kUsagePageKeyboard)
@@ -2756,13 +3054,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      uint64_t seen = 0;
+      if (log_on(Log::kMissing) && !gpu_call && !frame_call &&
+          log_sampled(std::hash<std::string>{}(cls) ^ (uint64_t{cn.type} << 40) ^ (uint64_t{selector} << 48), &seen)) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
         logf("  io_connect_method body(%u): %s", rq.size, hex);
-        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu), call %llu", cls.c_str(), cn.type,
+             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out,
+             (unsigned long long)seen);
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
@@ -2820,11 +3121,30 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "IOSurfaceRoot") {
         iosurface::Props props;
         bool have = selector == 0 && surface_props(inband, &props);
-        if (selector == 0 && !have) { out.ret = kIOReturnBadArgument; return true; }
+        if (selector == 0 && !have) {
+          // Properties this parser does not read: said (with all their bytes, once a process,
+          // then once in 2000), since the creator asks again and again.
+          static std::atomic<uint32_t> unread{0};
+          const uint32_t n = unread++;
+          if (n == 0 || n % 2000 == 0) {
+            logf("ikernel: IOSurface create %u: its %zu bytes of properties are not read here", n + 1, inband.size());
+            for (size_t o = 0; o < inband.size() && o < 4096 && n == 0; o += 64) {
+              char line[64 * 3 + 1];
+              int k = 0;
+              for (size_t i = o; i < inband.size() && i < o + 64; ++i)
+                k += snprintf(line + k, sizeof line - k, "%02x", static_cast<uint8_t>(inband[i]));
+              logf("  props %04zx: %s", o, line);
+            }
+          }
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
         std::vector<uint8_t> so;
         int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
         if (r) {
-          if (!frame_call) ILOG(kMissing, "IOSurface method %u -> %#x", selector, r);
+          uint64_t n = 0;
+          if (!frame_call && log_on(Log::kMissing) && log_sampled(0x105F000000000000ull | selector, &n))
+            logf("IOSurface method %u -> %#x (time %llu)", selector, r, (unsigned long long)n);
           out.ret = r;
           return true;
         }

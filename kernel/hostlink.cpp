@@ -9,18 +9,14 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#ifndef __NR_pidfd_open
-#define __NR_pidfd_open 434
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -37,6 +33,7 @@
 
 #include "battery.h"
 #include "log.h"
+#include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
 
@@ -632,6 +629,8 @@ void* audio_main(void* arg) {
     if (fds[1].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {  // the newcomer is the client
+        static int told;
+        if (told++ < 4) logf("ikernel: audio link: the app connected%s", format[0] ? "" : " (no format from the driver yet)");
         drop_client();
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -656,8 +655,32 @@ void* audio_main(void* arg) {
         memcpy(format, f, sizeof f);
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
-        out.insert(out.end(), record.data(), record.data() + r);
+      } else {
+        // What came and where it went: said at the first samples and then every 2^k records.
+        static uint64_t records, bytes, sent, lost;
+        static int peak;  // the loudest 16-bit sample since the last line (0: silence)
+        for (ssize_t i = 0; i + 1 < r; i += 2) {
+          int16_t v;
+          memcpy(&v, record.data() + i, 2);
+          const int a = v < 0 ? -v : v;
+          if (a > peak) peak = a;
+        }
+        ++records;
+        bytes += static_cast<uint64_t>(r);
+        if (client >= 0 && client_has_format && out.size() <= may_lag) {
+          out.insert(out.end(), record.data(), record.data() + r);
+          sent += static_cast<uint64_t>(r);
+        } else {
+          lost += static_cast<uint64_t>(r);
+        }
+        if ((records & (records - 1)) == 0 && records >= 1)
+        {
+          logf("ikernel: speaker: %llu writes, %llu bytes from macOS, %llu to the app, %llu with no app to take them; "
+               "loudest sample %d of 32767",
+               (unsigned long long)records, (unsigned long long)bytes, (unsigned long long)sent,
+               (unsigned long long)lost, peak);
+          peak = 0;
+        }
       }
     }
   }
@@ -1013,20 +1036,20 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   }
   if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
   clear_owner_watch();
-  int pfd = -1;
-  int pfd_err = 0;
-  {
+  if (allow_pidfd) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    pfd = static_cast<int>(syscall(__NR_pidfd_open, static_cast<pid_t>(owner_pid), 0u));
+    int pfd = pidfd::open(owner_pid);
     if (pfd >= 0) {
       owner_pidfd = pfd;
       if (ls >= 0 && ls == g_torch_listener) g_torch_owner_pidfd = pfd;
       watched_pid = owner_pid;
-    } else {
-      pfd_err = errno;
+      return true;
     }
+    if (errno == ENOSYS) allow_pidfd = false;
   }
-  if (pfd < 0 && pfd_err == ESRCH) {
+  // Without pidfds, the regular reaper releases the owner. Also catch an
+  // already reaped owner when resyncing the link.
+  if (kill(owner_pid, 0) < 0 && errno == ESRCH) {
     torch::release_process(owner_pid);
     return false;
   }

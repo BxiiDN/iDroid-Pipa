@@ -777,6 +777,9 @@ func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
 		return watchRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "Mac") {
+		if macBattery {
+			return macRegistryVersion + "battery\n"
+		}
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
@@ -865,12 +868,16 @@ func writeRegistryAndStamp(dir string, v value, stamp string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicMode(path, data, 0o644)
+}
+
+func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -889,7 +896,9 @@ func registryCmd(args []string) error {
 	fl := flag.NewFlagSet("registry", flag.ExitOnError)
 	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
 	camera := fl.Bool("camera", false, "include the experimental D27 camera and preview scaler in an output registry")
+	battery := fl.Bool("battery", false, "macOS: give the registry the battery service")
 	fl.Parse(args)
+	macBattery = *battery
 	if *root != "" {
 		if *camera || fl.NArg() > 1 {
 			usage()

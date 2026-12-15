@@ -20,6 +20,7 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
+#include "isa_compat.h"
 #include "log.h"
 #include "macho.h"
 #include "path.h"
@@ -435,6 +436,8 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   return true;
 }
 
+bool g_plain_load;  // --plain-load (set_plain_load)
+
 void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   if (patches.empty()) return;
   std::sort(patches.begin(), patches.end());
@@ -544,7 +547,95 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+// --plain-pacga: the PACGA of the cache images that trap on it most go to a stand-in of 6
+// instructions (isa_compat::pacga_stand_in: what the software does for the rest), each in a
+// slot of a page beside the image that ends in a B back. CoreFoundation's were over 17 million
+// traps in WindowServer alone, a check of each CF object it touches. Done where the cache is
+// mapped, before its ranges are kept, as the fast-svc rewrite is; the pages are kept with them.
+void patch_shared_cache_pacga() {
+  if (!isa_compat::plain_pacga()) return;
+  const uint64_t base = g_cache.base;
+  if (!base) return;
+  uint32_t images[2];
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  static const char* const kImages[] = {"/CoreFoundation", "/Foundation", "/libobjc.A.dylib"};
+  constexpr uint64_t kSlot = 28;  // 6 instructions and the B back
+  std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  size_t total = 0;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    const size_t len = strlen(name);
+    bool wanted = false;
+    for (const char* tail : kImages) {
+      const size_t t = strlen(tail);
+      wanted |= len >= t && !strcmp(name + len - t, tail);
+    }
+    if (!wanted) continue;
+    uint32_t mh[8];
+    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    std::vector<uint64_t> sites;
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd = rd<uint32_t>(cmds + at), clen = rd<uint32_t>(cmds + at + 4);
+      if (clen < 8 || clen > mh[5] - at) break;
+      if (cmd == 0x19 && clen >= 72 && (rd<uint32_t>(cmds + at + 60) & 4)) {
+        const uint32_t nsects = rd<uint32_t>(cmds + at + 64);
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= clen; ++s) {
+          const uint8_t* sect = cmds + at + 72 + s * 80;
+          const uint64_t saddr = rd<uint64_t>(sect + 32), ssize = rd<uint64_t>(sect + 40);
+          if (!(rd<uint32_t>(sect + 64) & 0x80000400u)) continue;
+          const auto* w = reinterpret_cast<const uint32_t*>(saddr);
+          uint32_t seq[6];
+          for (uint64_t i = 0; i < ssize / 4; ++i) {
+            if (isa_compat::pacga_stand_in(w[i], seq)) sites.push_back(saddr + i * 4);
+          }
+        }
+      }
+      at += clen;
+    }
+    if (sites.empty()) continue;
+    std::sort(sites.begin(), sites.end());
+    const uint64_t tramp_len = vm::round_up(sites.size() * kSlot);
+    const uint64_t tramp = alloc_trampoline_near(sites.front(), sites.back() + 4, tramp_len);
+    if (!tramp) continue;
+    void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED) continue;
+    std::vector<std::pair<uint64_t, uint32_t>> branches;
+    bool ok = true;
+    for (size_t i = 0; i < sites.size() && ok; ++i) {
+      const uint64_t slot = tramp + i * kSlot;
+      auto* tw = reinterpret_cast<uint32_t*>(slot);
+      uint32_t b_to = 0;
+      ok = isa_compat::pacga_stand_in(*reinterpret_cast<const uint32_t*>(sites[i]), tw) &&
+           encode_b(slot + 24, sites[i] + 4, &tw[6]) && encode_b(sites[i], slot, &b_to);
+      branches.emplace_back(sites[i], b_to);
+    }
+    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + tramp_len);
+    if (!ok || mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
+      munmap(mem, tramp_len);
+      continue;
+    }
+    vm::mark(tramp, tramp_len, true);
+    if (g_nro_ranges < kMaxRoRanges) {
+      g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
+    } else {
+      g_cache_overflow = true;
+    }
+    word_patches.insert(word_patches.end(), branches.begin(), branches.end());
+    total += sites.size();
+  }
+  patch_pages_words(word_patches);
+  logf("ikernel: plain-pacga: %zu PACGA in CoreFoundation, Foundation and libobjc to the stand-in", total);
+}
+
 }  // namespace
+
+uint64_t trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) { return alloc_trampoline_near(lo, hi, len); }
 
 namespace {
 struct KnownFile { uint64_t dev, ino; char path[512]; };
@@ -617,6 +708,7 @@ void map_shared_cache(const char* guest_dir) {
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
+  patch_shared_cache_pacga();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -706,6 +798,73 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+void set_plain_load(bool on) { g_plain_load = on; }
+
+// --plain-load (Settings: Faster M1 code, off by default): an image's pointer-authentication
+// instructions (RETAB, BLRAA, AUTDB, XPACD, LDRAA...) to the plain ones the software in
+// isa_compat does them as, where it is mapped from its file and before any of it runs: the
+// same rewrite fwprep makes in the shared cache, for dyld, the programs and the bundles and
+// libraries dyld maps from files (the Metal bundle). Each was a trap: dyld's alone some
+// hundreds of thousands at every program's start. Only instruction sections, from the image's
+// own load commands; nothing in the shared cache, and never corecrypto, whose self-test hashes
+// its code. Unlike --rewrite-pauth nothing is written while the code runs.
+void rewrite_pauth_image(uint64_t addr, uint64_t len) {
+  if (!g_plain_load || len < 32) return;
+  uint32_t mh[8];
+  memcpy(mh, reinterpret_cast<const void*>(addr), sizeof mh);
+  if (mh[0] != 0xFEEDFACFu || mh[1] != 0x0100000Cu /* CPU_TYPE_ARM64 */) return;
+  const uint32_t ncmds = mh[4], sizeofcmds = mh[5];
+  if (sizeofcmds > len - 32) return;
+  const uint8_t* cmds = reinterpret_cast<const uint8_t*>(addr + 32);
+  // The slide: the segment the header is in (file offset 0) has its vmaddr at addr.
+  uint64_t slide = 0;
+  bool header_seg = false;
+  for (uint32_t k = 0, off = 0; k < ncmds; ++k) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) return;
+    const uint8_t* c = cmds + off;
+    if (cmd == 0x19 /* LC_SEGMENT_64 */ && size >= 72 && rd<uint64_t>(c + 40) == 0 && rd<uint64_t>(c + 48)) {
+      slide = addr - rd<uint64_t>(c + 24);
+      header_seg = true;
+    }
+    if (cmd == 0xD /* LC_ID_DYLIB */ && size > 24) {
+      const uint32_t name = rd<uint32_t>(c + 8);
+      static const char kKeep[] = "/usr/lib/system/libcorecrypto.dylib";
+      if (name < size && size - name >= sizeof kKeep && !memcmp(c + name, kKeep, sizeof kKeep)) return;
+    }
+    off += size;
+  }
+  if (!header_seg) return;
+  uint64_t words = 0;
+  for (uint32_t k = 0, off = 0; k < ncmds; ++k) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) break;
+    const uint8_t* c = cmds + off;
+    if (cmd == 0x19 && size >= 72) {
+      const uint32_t nsects = rd<uint32_t>(c + 64);
+      for (uint32_t i = 0; i < nsects && 72 + (i + 1) * 80ull <= size; ++i) {
+        const uint8_t* sect = c + 72 + i * 80;
+        const uint64_t at = rd<uint64_t>(sect + 32) + slide, bytes = rd<uint64_t>(sect + 40);
+        const uint32_t flags = rd<uint32_t>(sect + 64);
+        // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS; wholly in what was mapped.
+        if (!(flags & 0x80000400u) || at < addr || at - addr > len || bytes > len - (at - addr)) continue;
+        auto* w = reinterpret_cast<uint32_t*>(at);
+        for (uint64_t j = 0; j < bytes / 4; ++j) {
+          if (const uint32_t plain = isa_compat::plain_word(w[j])) {
+            w[j] = plain;
+            ++words;
+          }
+        }
+      }
+    }
+    off += size;
+  }
+  if (!words) return;
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  isa_compat::note_plain_at_load(words);
+  ILOG(kLoad, "plain-load: %llu words at %#llx", (unsigned long long)words, (unsigned long long)addr);
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
@@ -789,6 +948,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
+    isa_compat::note_dyld(slide, slide + aligned_total);
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
@@ -845,6 +1005,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 dyld_tramp = 0;  // consumed
               }
             }
+            if (fileoff == 0) rewrite_pauth_image(vmaddr, filesize);
           }
           mprotect(r, mapped, prot);
           if (fileoff == 0) mh = vmaddr;

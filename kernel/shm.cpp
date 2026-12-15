@@ -57,6 +57,12 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 // How long a locker sleeps before it looks whether the owner still exists.
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
+// --ipc-spin (Settings: Faster messages, off by default): a locker looks longer before it
+// sleeps on the IPC lock (20 us, not 4). A first version also had every wait look at its word
+// for 30 us before sleeping: WindowServer's profile showed 11% of its CPU spent so, the replies
+// it waits for coming later than that, and it was taken out.
+constexpr uint64_t kSpinLookUs = 20;
+bool g_ipc_spin = false;
 
 inline uint64_t ticks() {
   uint64_t t;
@@ -67,6 +73,10 @@ inline uint64_t tick_rate() {
   uint64_t f;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f;
+}
+uint64_t us_ticks(uint64_t us) {
+  const uint64_t t = tick_rate() * us / 1000000;
+  return t ? t : 1;
 }
 
 // Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
@@ -101,15 +111,13 @@ void Lock::lock() {
       // Short spin for uncontended-microsecond critical sections; sleep quickly if the
       // holder is preempted or doing heavier work.
       looked = true;
-      static const uint64_t kLimit = [] {
-        uint64_t l = tick_rate() * kLookUs / 1000000;
-        return l ? l : 1;
-      }();
+      static const uint64_t kLimit = us_ticks(kLookUs), kSpinLimit = us_ticks(kSpinLookUs);
+      const uint64_t limit = g_ipc_spin ? kSpinLimit : kLimit;
       uint64_t t0 = ticks();
       do {
         asm volatile("yield");
         v = s_.load(std::memory_order_relaxed);
-      } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
+      } while ((v & kTid) != 0 && ticks() - t0 < limit);
       continue;
     }
     if (!(v & kWaiters)) {
@@ -147,6 +155,8 @@ void wake_all(std::atomic<uint32_t>* w) {
   w->fetch_add(1, std::memory_order_release);
   futex_wake_all(w);
 }
+
+void set_ipc_spin(bool on) { g_ipc_spin = on; }
 
 bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
   struct timespec ts, *tp = nullptr;

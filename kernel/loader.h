@@ -36,6 +36,10 @@ void map_shared_cache(const char* guest_dir);
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
 
+// A free guest range of `len` bytes in the shared region within reach of a B (±120 MiB) of
+// every address in [lo, hi), or 0.
+uint64_t trampoline_near(uint64_t lo, uint64_t hi, uint64_t len);
+
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
@@ -46,6 +50,11 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// --plain-load: the pointer-authentication instructions of the image whose Mach-O header is
+// at `addr` (its first segment, `len` bytes of it from the file, still writable) made plain
+// before any of it runs. Nothing without the flag.
+void set_plain_load(bool on);
+void rewrite_pauth_image(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

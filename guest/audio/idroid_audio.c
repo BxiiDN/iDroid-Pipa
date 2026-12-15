@@ -21,6 +21,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -33,6 +34,7 @@
 #include <sys/socket.h>
 #include <string.h>
 #include <unistd.h>
+#include <TargetConditionals.h>
 
 enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream };
 enum { kSpeaker, kActuator, kDeviceCount };  // the devices, as the arrays below have them
@@ -69,6 +71,54 @@ static const AudioStreamBasicDescription kFormat = {
     .mChannelsPerFrame = kChannels,
     .mBitsPerChannel = 16,
 };
+
+// What the audio server mixes in. iOS's mixes in the device's own 16-bit format. On macOS the
+// speaker's stream is 32-bit float both ways (virtual and physical, as BlackHole's is): the
+// HAL handed coreaudiod's in-process driver its mix in the physical format, so with a 16-bit
+// physical format the float reading of it was noise. The driver turns the float mix into the
+// 16-bit samples the link carries.
+#if TARGET_OS_OSX
+static const AudioStreamBasicDescription kMixFormat = {
+    .mSampleRate = kSampleRate,
+    .mFormatID = kAudioFormatLinearPCM,
+    .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+    .mBytesPerPacket = kChannels * 4,
+    .mFramesPerPacket = 1,
+    .mBytesPerFrame = kChannels * 4,
+    .mChannelsPerFrame = kChannels,
+    .mBitsPerChannel = 32,
+};
+#define kPhysicalFormat kMixFormat
+
+// macOS's Output volume and mute (the menu bar's and Control Center's slider, the keys): the
+// speaker's own controls, applied to the mix here. They start at full and unmuted, as the
+// sound was before there were any.
+enum { kObjVolume = kObjActuatorStream + 1, kObjMute };
+static const AudioObjectID kSpeakerOwned[3] = {kObjStream, kObjVolume, kObjMute};
+#define kMinDb -64.0f
+static _Atomic float gScalar = 1.0f;  // the slider, 0 to 1
+static atomic_bool gMuted = false;
+// The slider's position to the gain: squared, so its middle sounds like the middle.
+static float scalar_to_db(float s) {
+  const float gain = s * s;
+  return gain <= 0.00063f ? kMinDb : 20.0f * log10f(gain);
+}
+static float db_to_scalar(float db) {
+  if (!(db > kMinDb)) return 0;
+  if (db > 0) db = 0;
+  return sqrtf(powf(10.0f, db / 20.0f));
+}
+static void changed(AudioObjectID object, AudioObjectPropertySelector a, AudioObjectPropertySelector b) {
+  if (!gHost) return;
+  const AudioObjectPropertyAddress addresses[2] = {
+      {a, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+      {b, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+  gHost->PropertiesChanged(gHost, object, b ? 2 : 1, addresses);
+}
+#else
+#define kMixFormat kFormat
+#define kPhysicalFormat kFormat
+#endif
 
 // The actuator's: the same but for its one channel.
 static const AudioStreamBasicDescription kActuatorFormat = {
@@ -293,8 +343,17 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
         case kAudioObjectPropertyOwnedObjects:
+#if TARGET_OS_OSX
+          if (index == kSpeaker)
+            return put_array(kSpeakerOwned, output_side ? 3 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+#endif
+          return put_array(stream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyStreams: return put_array(stream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
-        case kAudioObjectPropertyControlList: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioObjectPropertyControlList:
+#if TARGET_OS_OSX
+          if (index == kSpeaker) return put_array(kSpeakerOwned + 1, 2, sizeof(AudioObjectID), inSize, outSize, out);
+#endif
+          return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
           static const AudioValueRange kRates[1] = {{kSampleRate, kSampleRate}};
@@ -341,14 +400,60 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, *format);
-        case kAudioStreamPropertyAvailableVirtualFormats:
+          PUT(AudioStreamBasicDescription, index == kActuator ? *format : kMixFormat);
+        case kAudioStreamPropertyPhysicalFormat:
+          PUT(AudioStreamBasicDescription, index == kActuator ? *format : kPhysicalFormat);
+        case kAudioStreamPropertyAvailableVirtualFormats: {
+          const AudioStreamRangedDescription kFormats[1] = {
+              {index == kActuator ? *format : kMixFormat, {kSampleRate, kSampleRate}}};
+          return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
+        }
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-          const AudioStreamRangedDescription kFormats[1] = {{*format, {kSampleRate, kSampleRate}}};
+          const AudioStreamRangedDescription kFormats[1] = {
+              {index == kActuator ? *format : kPhysicalFormat, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
         }
       }
       break;
+#if TARGET_OS_OSX
+    case kObjVolume:
+    case kObjMute:
+      switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass:
+          PUT(AudioClassID, object == kObjVolume ? kAudioLevelControlClassID : kAudioBooleanControlClassID);
+        case kAudioObjectPropertyClass:
+          PUT(AudioClassID, object == kObjVolume ? kAudioVolumeControlClassID : kAudioMuteControlClassID);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjDevice);
+        case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioControlPropertyScope: PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyElement: PUT(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
+      }
+      if (object == kObjMute) {
+        if (a->mSelector == kAudioBooleanControlPropertyValue) PUT(UInt32, atomic_load(&gMuted) ? 1 : 0);
+        break;
+      }
+      switch (a->mSelector) {
+        case kAudioLevelControlPropertyScalarValue: PUT(Float32, atomic_load(&gScalar));
+        case kAudioLevelControlPropertyDecibelValue: PUT(Float32, scalar_to_db(atomic_load(&gScalar)));
+        case kAudioLevelControlPropertyDecibelRange: {
+          const AudioValueRange range = {kMinDb, 0};
+          PUT(AudioValueRange, range);
+        }
+        case kAudioLevelControlPropertyConvertScalarToDecibels:
+        case kAudioLevelControlPropertyConvertDecibelsToScalar:
+          // The value to convert comes in the buffer the answer goes to.
+          *outSize = sizeof(Float32);
+          if (out) {
+            if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            Float32* v = out;
+            *v = a->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels
+                     ? scalar_to_db(*v < 0 ? 0 : *v > 1 ? 1 : *v)
+                     : db_to_scalar(*v);
+          }
+          return kAudioHardwareNoError;
+      }
+      break;
+#endif
     default:
       return kAudioHardwareBadObjectError;
   }
@@ -356,6 +461,11 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 }
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
+#if TARGET_OS_OSX
+  if (object == kObjVolume)
+    return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
+  if (object == kObjMute) return selector == kAudioBooleanControlPropertyValue;
+#endif
   if (object == kObjDevice || object == kObjActuator) return selector == kAudioDevicePropertyNominalSampleRate;
   if (object == kObjStream || object == kObjActuatorStream)
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
@@ -423,10 +533,31 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       return *(const Float64*)inData == kSampleRate ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
     case kAudioStreamPropertyIsActive:
       return kAudioHardwareNoError;
+#if TARGET_OS_OSX
+    case kAudioLevelControlPropertyScalarValue:
+    case kAudioLevelControlPropertyDecibelValue: {
+      if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+      Float32 v = *(const Float32*)inData;
+      if (v != v) return kAudioHardwareIllegalOperationError;  // NaN
+      if (address->mSelector == kAudioLevelControlPropertyDecibelValue) v = db_to_scalar(v);
+      v = v < 0 ? 0 : v > 1 ? 1 : v;
+      if (atomic_exchange(&gScalar, v) != v)
+        changed(kObjVolume, kAudioLevelControlPropertyScalarValue, kAudioLevelControlPropertyDecibelValue);
+      return kAudioHardwareNoError;
+    }
+    case kAudioBooleanControlPropertyValue: {
+      if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+      const bool muted = *(const UInt32*)inData != 0;
+      if (atomic_exchange(&gMuted, muted) != muted) changed(kObjMute, kAudioBooleanControlPropertyValue, 0);
+      return kAudioHardwareNoError;
+    }
+#endif
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
       const AudioStreamBasicDescription* f = inData;
-      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : &kFormat;
+      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat
+                                               : address->mSelector == kAudioStreamPropertyVirtualFormat ? &kMixFormat
+                                                                                                          : &kPhysicalFormat;
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
@@ -463,7 +594,13 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
   const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, 16};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
+#if TARGET_OS_OSX
+  // macOS keeps its own volume (the mix comes scaled): the tablet's media volume stays the
+  // user's, never set from a preference that on macOS is not the speaker's.
+  gVolumeDev = -1;
+#else
   gVolumeDev = open("/dev/idroid-volume", O_RDWR | O_CLOEXEC);
+#endif
   if (gVolumeDev >= 0) {
     int one = 1;
     setsockopt(gVolumeDev, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);  // a host that went: EPIPE
@@ -581,7 +718,23 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
   if (stream != kObjStream) return kAudioHardwareNoError;
   // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
   // is a cycle lost: this thread does not wait.
+#if TARGET_OS_OSX
+  // The float mix, as the link's 16-bit samples (clipped), a cycle's worth at a time.
+  if (gSpeaker >= 0) {
+    static int16_t samples[4096 * kChannels];
+    const float* mix = mainBuffer;
+    const float s = atomic_load(&gScalar);
+    const float scale = atomic_load(&gMuted) ? 0.0f : s * s * 32767.0f;  // the Output volume
+    UInt32 n = frames > 4096 ? 4096 : frames;
+    for (UInt32 i = 0; i < n * kChannels; ++i) {
+      float v = mix[i] * scale;
+      samples[i] = (int16_t)(v > 32767.0f ? 32767.0f : v < -32768.0f ? -32768.0f : v);
+    }
+    write(gSpeaker, samples, (size_t)n * kBytesPerFrame);
+  }
+#else
   if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+#endif
   return kAudioHardwareNoError;
 }
 

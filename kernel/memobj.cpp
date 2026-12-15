@@ -3,6 +3,7 @@
 #include "memobj.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -511,6 +512,21 @@ void visit_maps(uint64_t addr, Visit visit) {
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
     int pos = 0;
+    // The line's end first, by hand: a mapping that ends at or below addr is passed over
+    // without sscanf, which over a whole big map was a cost of its own.
+    {
+      const char* p = strchr(g_maps_line, '-');
+      if (!p) return;
+      unsigned long long end = 0;
+      int digits = 0;
+      for (++p;; ++p, ++digits) {
+        const char c = *p;
+        const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (d < 0) break;
+        end = end << 4 | static_cast<unsigned>(d);
+      }
+      if (digits && *p == ' ' && end <= addr) return;
+    }
     if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
       return;
     if (hi <= addr) return;
@@ -895,6 +911,17 @@ bool on_write_fault(uint64_t addr) {
     }
   }
   return false;
+}
+
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
+  if (sig != SIGSEGV) return false;
+  // Android 4.19 kernels with CONFIG_SPECULATIVE_PAGE_FAULT report multi-threaded write
+  // permission faults as SEGV_MAPERR instead of SEGV_ACCERR; on_write_fault() only matches
+  // tracked writable CoW ranges (and unmap/mprotect drop them), so genuine unmapped faults
+  // still fall through.
+  if (si_code != SEGV_ACCERR && si_code != SEGV_MAPERR) return false;
+  if (pc == addr) return false;
+  return on_write_fault(addr);
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {

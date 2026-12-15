@@ -19,6 +19,12 @@
 
 ---
 
+> **macDroid** (this repository, iDroid-Pipa) is a fork of iDroid for the Xiaomi Pad 6 (Snapdragon 870, Adreno 650) that
+> runs macOS on a MacBook Air only, at the tablet's own 2880×1800, with the touchscreen as a
+> trackpad or (experimental) direct touch. The iPhone, iPad and Apple Watch systems are
+> removed. What differs from upstream, and what is still untested on the device:
+> [docs/pipa.md](docs/pipa.md). The rest of this page is upstream's.
+
 iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
 on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
 emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
@@ -84,10 +90,10 @@ The in-app setup guide checks your device automatically. See
 | Requirement | Details |
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 5.13 or later (5.10 on some devices) |
+| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 8 GB RAM |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno); falls back to CPU rendering otherwise |
+| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
 | **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started

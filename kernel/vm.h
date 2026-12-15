@@ -48,6 +48,8 @@ void reset_keeping(const Range* kept, int nkept);
 // overlapping them forces a full remap on the next exec.
 void set_ro_cache_ranges(const Range* ranges, int nranges);
 void note_ro_cache_write(uint64_t addr, uint64_t len);
+// Whether [addr, addr + len) touches the shared cache's read-only ranges (kept across exec).
+bool in_ro_cache(uint64_t addr, uint64_t len);
 bool ro_cache_dirty();
 void clear_ro_cache_dirty();
 

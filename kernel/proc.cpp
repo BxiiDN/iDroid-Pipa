@@ -3,11 +3,13 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
+#include "isa_compat.h"
 #include "torch.h"
 
 #include <fcntl.h>
@@ -55,10 +57,12 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  fileport::before_fork();
   trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   trap::necp_after_fork();
+  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -243,7 +247,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -261,7 +265,6 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
-  shared_slot("fileports", 64 * 1024);
   shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
@@ -322,6 +325,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
+  isa_compat::reset();
+  profile_exec();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -399,9 +404,10 @@ void on_exit(int status) {
 // itself when memory runs out, lowest priority first; ikernel has no memorystatus daemon,
 // and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
-// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
-// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// MemAvailable and under pressure kills restartable guest processes (shed_under_pressure says
+// which, at what level): duplicate XPC service instances first, then XPC services, on-demand
+// extensions (.appex, which launchd starts again when asked), and below 6% the wallpaper's
+// extension and non-core system daemons. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
@@ -468,6 +474,17 @@ void shed_under_pressure() {
   if (pct >= 12) return;
   const bool severe = pct < 6;
 
+  // What is shed, at which level (MemAvailable in % of MemTotal; on an 8 GB tablet with macOS
+  // up, Android keeps it near 11-12% for long stretches, so 12% is no emergency there):
+  //   tier 0, below 12%: an instance of an XPC service that two newer ones of the same
+  //           service have followed. A per-client XPC service whose client has gone stays parked (on the
+  //           tablet: twenty SetStoreUpdateService processes, a gigabyte between them).
+  //   (tier 1, any other XPC service, is not used: a single instance may be one the screen
+  //   relies on, such as ViewBridge's remote views or authd behind an unlock dialog.)
+  //   tier 2, below 8%:  on-demand extensions (.appex), but not the wallpaper's: shed at 12%
+  //           as before, System Settings' panes (Wi-Fi, Bluetooth, Sound...) were gone a second
+  //           after they opened, and the desktop turned grey.
+  //   tier 3, below 6%:  the wallpaper's extension, and non-core system daemons.
   struct Victim {
     int32_t pid;
     int32_t host;
@@ -482,14 +499,32 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos)
-        tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !protected_daemon(p.path) &&
-               gp.find(".app/") == std::string_view::npos &&
-               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
-      else
+      // XPC services the desktop shows or plays through are not shed: the audio server's
+      // driver host (the speaker), video decoding (the wallpaper's film), the wallpaper's own.
+      const bool keep_xpc = gp.find("audio") != std::string_view::npos || gp.find("Audio") != std::string_view::npos ||
+                            gp.find("VTDecoder") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos;
+      if (gp.find(".xpc/") != std::string_view::npos && !keep_xpc && !protected_daemon(p.path)) {
+        // Two newer instances of the same service at least: this one has piled up (the two
+        // newest are kept, for clients that may be on the screen).
+        int newer = 0;
+        for (auto& q : g->procs)
+          if (&q != &p && q.used && !q.exited && q.host_pid > 0 && q.pid > p.pid && !strcmp(q.path, p.path))
+            ++newer;
+        // Only one that has piled up: a single instance of a service may be one the screen is
+        // using (ViewBridge's remote views in System Settings, authd behind an unlock dialog).
+        if (newer < 2) continue;
+        tier = 0;
+      } else if (gp.find(".appex/") != std::string_view::npos) {
+        tier = gp.find("Wallpaper") != std::string_view::npos ? 3 : 2;  // the desktop's picture last
+      } else if (severe && !protected_daemon(p.path) &&
+                 gp.find(".app/") == std::string_view::npos &&
+                 (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
+        tier = 3;  // a non-core system daemon binary, never an app or protected daemon
+      } else {
         continue;
+      }
+      static constexpr long kBelow[] = {12, 9, 8, 6};
+      if (pct >= kBelow[tier]) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
@@ -499,8 +534,9 @@ void shed_under_pressure() {
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-  // and entries are recorded only after a successful kill.
+  // not relief (a duplicate XPC instance counts by its pid: each is shed once). Capacity 512
+  // (> 20 s * 16 severe kills/s = 320), only expired slots reused, and entries are recorded
+  // only after a successful kill.
   constexpr int kCooldownCap = 512;
   constexpr int64_t kCooldownNs = 20000000000LL;
   static struct {
@@ -509,7 +545,7 @@ void shed_under_pressure() {
   } shed[kCooldownCap];
   const int budget = severe ? 16 : 8;
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+  for (int tier = 0; tier <= 3 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
@@ -517,6 +553,7 @@ void shed_under_pressure() {
         vh ^= static_cast<uint8_t>(*s);
         vh *= 1099511628211ull;
       }
+      if (tier == 0) vh = (vh ^ static_cast<uint32_t>(victims[i].pid)) * 1099511628211ull;
       if (vh == 0) vh = 1;
       bool recent = false;
       int free_slot = -1;
@@ -591,11 +628,31 @@ bool poll_children() {
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
+// Programs macOS does not get to start here. OtherUsersStorageExtension (System Settings >
+// General > Storage, the space of the Mac's other users: on the tablet there is only one)
+// spun in SystemMigration with a core to itself for as long as it ran, minutes on end, with
+// or without the Faster switches; its pane kept saying "Loading items...". Refused, it is a
+// category the pane does without.
+static bool refused_program(const char* gpath) {
+  static const char* const kRefused[] = {"/OtherUsersStorageExtension"};
+  if (!identity::mac()) return false;
+  const size_t len = strlen(gpath);
+  for (const char* tail : kRefused) {
+    const size_t t = strlen(tail);
+    if (len >= t && !strcmp(gpath + len - t, tail)) {
+      logf("ikernel: %s is not started here (it only spins)", gpath);
+      return true;
+    }
+  }
+  return false;
+}
+
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (refused_program(gpath)) return trap::Sys::fail(d::ENOENT_);
 
   short flags = 0;
   uint64_t fa = 0, pa = 0;
@@ -611,10 +668,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
-    if (desc[6] >= 8 && desc[7]) {
+    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
+      // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
+      // libsandbox) rather than built-in kernel profiles applied at exec; skipping
+      // sandbox_spawnattrs_t lets secinitd + user containermanagerd assign the user's
+      // container and apply App Sandbox after exec.
       const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
       int32_t count;
       memcpy(&count, mx + 4, 4);
@@ -834,6 +895,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
+  isa_compat::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
@@ -849,8 +911,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
-      if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      if (type >= 0 && type <= 3 && fileport::is_endpoint(fd)) continue;
+      if (type == 2) {
+        int nfd;
+        memcpy(&nfd, act + 8, 4);
+        if (fileport::is_endpoint(nfd)) continue;
+        if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
+      } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
       // descriptor an action closes or replaces is no longer the socket it held back.
       if (type == 1) {
@@ -971,6 +1038,7 @@ trap::Sys fork() {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  isa_compat::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
@@ -989,6 +1057,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (refused_program(gpath)) return trap::Sys::fail(d::ENOENT_);
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
@@ -1001,6 +1070,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  isa_compat::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();

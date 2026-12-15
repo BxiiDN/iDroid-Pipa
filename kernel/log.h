@@ -34,6 +34,12 @@ void log_init();
 bool is_log_file(int fd, const char* path = nullptr);
 inline bool log_on(Log l) { return (g_log_mask & static_cast<uint32_t>(l)) != 0; }
 
+// For a line that can come each frame (a call that is not answered, an IOKit method): true
+// its first 4 times for `key` in this process, then at the 8th, 16th, 32nd... time, and
+// `*seen` says how many times it came. The log said it once a call before: 33 MB in minutes
+// with Detailed log on, each line a write to flash on the compositor's path.
+bool log_sampled(uint64_t key, uint64_t* seen);
+
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void vlogf(const char* fmt, va_list ap);
 [[noreturn]] void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));

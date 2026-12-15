@@ -464,3 +464,36 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 		t.Fatalf("second refresh modified registry.bin: %q (%v)", got, err)
 	}
 }
+
+// The Battery switch: the Mac's registry has the battery service only with it, and its stamp
+// differs, so switching makes the registry again.
+func TestMacBatterySwitch(t *testing.T) {
+	defer func() { macBattery = false }()
+	dt := &dtNode{props: []dtProp{
+		{name: "name", value: []byte("device-tree\x00")},
+		{name: "model", value: []byte("MacBookAir10,1\x00")},
+	}}
+	var has func(n *regNode) bool
+	has = func(n *regNode) bool {
+		if n.class == "AppleSmartBattery" {
+			return true
+		}
+		for _, c := range n.children {
+			if has(c) {
+				return true
+			}
+		}
+		return false
+	}
+	macBattery = false
+	if has(buildMacRegistry(dt)) || stampFor(dt) != macRegistryVersion {
+		t.Fatal("Battery off: no battery, the stamp as before")
+	}
+	macBattery = true
+	if !has(buildMacRegistry(dt)) {
+		t.Fatal("Battery on: the registry has AppleSmartBattery")
+	}
+	if stampFor(dt) == macRegistryVersion {
+		t.Fatal("Battery on: the stamp differs")
+	}
+}

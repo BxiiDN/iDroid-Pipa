@@ -1,5 +1,9 @@
 # Hardware rendering
 
+The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
+On Android 11 the display link assigns each live buffer an ID until the reader removes it.
+On Android 12 and later it uses the platform buffer IDs.
+
 iOS draws with Metal. Here Metal's commands are carried out by the Android device's GPU
 through Vulkan, with [reims-vgpu](https://github.com/steelbrain/reims-vgpu) (a
 paravirtual Metal device made for macOS guests) doing both ends of it:
@@ -120,7 +124,7 @@ scripts/build-apk.sh            # the app (its package carries the display's rel
 export ANDROID_SERIAL=...       # the phone
 adb install -r build/apk/idroid.apk
 scripts/boot-gpu.sh             # scripts/boot-gpu.sh stop
-adb shell am start -n dev.idroid.panel/.MainActivity
+adb shell am start -n com.bxiidn.macdroid/.MainActivity
 ```
 
 `boot-gpu.sh` expects the device as `scripts/boot.sh` leaves it (the root file system in
@@ -237,7 +241,7 @@ one per line, which replaces the host's `-v` for that boot.
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's
   rings, queues, each buffer's operations, the display's events and the surfaces, into
   `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
-  ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
+  ended the host once). The app's host: `adb shell run-as com.bxiidn.macdroid sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
   ([docs/development.md](../docs/development.md)); the app's, as the app's user, into

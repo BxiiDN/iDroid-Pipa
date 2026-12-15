@@ -204,6 +204,8 @@ void note_ro_cache_write(uint64_t addr, uint64_t len) {
   if (overlaps_ro_cache(addr, len)) g_ro_dirty.store(true, std::memory_order_relaxed);
 }
 
+bool in_ro_cache(uint64_t addr, uint64_t len) { return overlaps_ro_cache(addr, len); }
+
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
 void clear_ro_cache_dirty() { g_ro_dirty.store(false, std::memory_order_relaxed); }
 
