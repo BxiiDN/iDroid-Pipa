@@ -1448,7 +1448,23 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
            (unsigned long long)g.regs[5], (unsigned long long)g.pc, (unsigned long long)g.regs[30]);
       log_guest_frames(g.regs[29]);
     } else if (!pc) {
-      logf("  not in a call (guest thread %d)", cur ? cur->host_tid : -1);
+      // A guest thread's jump to 0 (Calendar's): its registers and frames, to find who
+      // branched there or what gave the thread no entry.
+      const auto& g = uc->uc_mcontext;
+      logf("  not in a call (guest thread %d): sp %#llx fp %#llx x0 %#llx x1 %#llx x2 %#llx x3 %#llx "
+           "x8 %#llx x16 %#llx x17 %#llx x19 %#llx x20 %#llx",
+           cur ? cur->host_tid : -1, (unsigned long long)g.sp, (unsigned long long)g.regs[29],
+           (unsigned long long)g.regs[0], (unsigned long long)g.regs[1], (unsigned long long)g.regs[2],
+           (unsigned long long)g.regs[3], (unsigned long long)g.regs[8], (unsigned long long)g.regs[16],
+           (unsigned long long)g.regs[17], (unsigned long long)g.regs[19], (unsigned long long)g.regs[20]);
+      char where[256];
+      for (int r : {0, 1, 2, 3, 8, 16, 17, 19, 20}) {
+        if (!vm::in_guest(g.regs[r])) continue;
+        where[0] = 0;
+        describe_guest_pc(g.regs[r], where, sizeof where);
+        if (where[0]) logf("    x%d%s", r, where);
+      }
+      if (vm::in_guest(g.regs[29])) log_guest_frames(g.regs[29]);
     }
     if (si->si_code <= 0) {
       // Sent by kill(1): dump guest stacks of threads waiting in syscalls and recent kevents.
