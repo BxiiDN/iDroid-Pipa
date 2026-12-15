@@ -89,6 +89,9 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
             const char* base) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
+  // A null path is the caller's mistake, which XNU answers with EFAULT (FaceTime's
+  // access(NULL, R_OK) took the whole process down in strlen here).
+  if (!guest) return darwin::EFAULT_;
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
